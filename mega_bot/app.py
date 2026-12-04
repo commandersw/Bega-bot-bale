@@ -750,7 +750,8 @@ class MegaBot:
                 if not hasattr(self, 'spy'):
                     self.spy = SpyGameManager(self)
                 uname = (user.get('first_name') or user.get('username') or str(uid))[:40]
-                handled = await self.spy.on_group_text(chat_id, int(uid), text, is_bot=False, display_name=uname)
+                mid_msg = int(msg.get("message_id") or 0) or None
+                handled = await self.spy.on_group_text(chat_id, int(uid), text, is_bot=False, display_name=uname, message_id=mid_msg)
                 if handled:
                     return
             except Exception:

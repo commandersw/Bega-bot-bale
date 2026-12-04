@@ -77,11 +77,30 @@ CAT_LABELS = {
 }
 
 
-def pick_word(enabled: Iterable[str] | None = None) -> tuple[str, str]:
-    """Return (category_key, word)."""
+def pick_word(
+    enabled: Iterable[str] | None = None,
+    exclude: Iterable[str] | None = None,
+) -> tuple[str, str]:
+    """Return (category_key, word), avoiding exclude when possible."""
     keys = [k for k in (enabled or []) if k in CATEGORIES and k != "all"]
     if not keys:
         keys = list(CATEGORIES.keys())
-    cat = random.choice(keys)
-    word = random.choice(CATEGORIES[cat])
+    ban = {_norm(x) for x in (exclude or []) if x}
+    pool: list[tuple[str, str]] = []
+    for cat in keys:
+        for w in CATEGORIES[cat]:
+            if _norm(w) not in ban:
+                pool.append((cat, w))
+    if not pool:
+        # all used — allow full pool again
+        for cat in keys:
+            for w in CATEGORIES[cat]:
+                pool.append((cat, w))
+    cat, word = random.choice(pool)
     return cat, word
+
+
+def _norm(s: str) -> str:
+    t = (s or "").strip().lower()
+    t = t.replace("ي", "ی").replace("ى", "ی").replace("ك", "ک")
+    return t

@@ -67,7 +67,34 @@ def is_spy_trigger(text: str) -> bool:
     return False
 
 
+def is_role_claim_text(text: str) -> bool:
+    """Messages that spoil spy role in public chat."""
+    n = _norm_fa(text)
+    if not n:
+        return False
+    # exact-ish spoilers
+    patterns = (
+        "من جاسوسم", "من جاسوس هستم", "من جاسوسم.", "حاسوس", "من حاسوسم",
+        "من حاسوس هستم", "من اسپای ام", "من اسپای هستم", "من spy هستم",
+        "i am spy", "i'm the spy", "im the spy", "من جاسوسم!",
+        "جاسوسم", "حاسوسم", "من نقش جاسوس", "نقش من جاسوس",
+    )
+    for p in patterns:
+        if _norm_fa(p) == n or _norm_fa(p) in n:
+            return True
+    # short claims
+    if n in ("جاسوس", "حاسوس", "اسپای", "spy", "jasos") and len(n) <= 12:
+        # only treat as claim when not a pure start trigger handled elsewhere
+        return True
+    if "جاسوس" in n and any(x in n for x in ("من", "هستم", "هست", "شدم", "نقش")):
+        return True
+    if "حاسوس" in n:
+        return True
+    return False
+
+
 def is_spy_cancel(text: str) -> bool:
+
     n = _norm_fa(text)
     if not n:
         return False
@@ -653,6 +680,73 @@ class SpyGameManager:
         await self.bot._cb_ack(cb_id, "خارج شدی")
         await self.bot.safe_edit(chat_id, mid, await self._lobby_text(game_id, cfg), self._lobby_kb(game_id))
 
+
+    async def _recent_spy_ids(self, chat_id: int, limit_games: int = 5) -> set[int]:
+        """Players who were spy in the last N finished/cancelled games in this chat."""
+        try:
+            rows = await self.db.pool.fetch(
+                """
+                SELECT game_id FROM spy_games
+                WHERE chat_id=$1 AND phase IN ('ended', 'cancelled')
+                  AND secret_word IS NOT NULL
+                ORDER BY created_at DESC
+                LIMIT $2
+                """,
+                int(chat_id), int(limit_games),
+            )
+            gids = [r["game_id"] for r in (rows or [])]
+            if not gids:
+                return set()
+            spies = await self.db.pool.fetch(
+                """
+                SELECT DISTINCT user_id FROM spy_players
+                WHERE game_id = ANY($1::text[]) AND role = 'spy'
+                """,
+                gids,
+            )
+            return {int(r["user_id"]) for r in (spies or [])}
+        except Exception:
+            log.exception("recent spy ids")
+            return set()
+
+    async def _recent_words(self, chat_id: int, limit: int = 40) -> set[str]:
+        try:
+            rows = await self.db.pool.fetch(
+                """
+                SELECT secret_word FROM spy_games
+                WHERE chat_id=$1 AND secret_word IS NOT NULL AND secret_word <> ''
+                ORDER BY created_at DESC
+                LIMIT $2
+                """,
+                int(chat_id), int(limit),
+            )
+            return {str(r["secret_word"]).strip() for r in (rows or []) if r.get("secret_word")}
+        except Exception:
+            return set()
+
+    def _assign_spies(self, player_ids: list[int], spies_n: int, avoid: set[int]) -> set[int]:
+        ids = list(player_ids)
+        random.shuffle(ids)
+        prefer = [i for i in ids if i not in avoid]
+        rest = [i for i in ids if i in avoid]
+        ordered = prefer + rest  # avoid-recent last
+        n = min(int(spies_n), len(ordered))
+        return set(ordered[:n])
+
+    def _order_turns(self, player_ids: list[int], spy_ids: set[int]) -> list[int]:
+        """First speaker is never a spy when possible; spies at 2nd+ positions."""
+        spies = [i for i in player_ids if i in spy_ids]
+        citizens = [i for i in player_ids if i not in spy_ids]
+        random.shuffle(spies)
+        random.shuffle(citizens)
+        if not citizens:
+            random.shuffle(spies)
+            return spies
+        first = citizens[0]
+        rest = citizens[1:] + spies
+        random.shuffle(rest)
+        return [first] + rest
+
     async def _begin_game(self, game_id: str, g: dict, cb_id, chat_id, mid) -> None:
         if g.get("phase") != PH_LOBBY:
             await self.bot._cb_alert(cb_id, "الان نمی‌شود شروع کرد.")
@@ -668,26 +762,27 @@ class SpyGameManager:
         if len(pl) != need:
             await self.bot._cb_alert(cb_id, f"باید دقیقاً {need} بازیکن باشد (الان {len(pl)}).")
             return
-        # pick word
+        # pick non-repeating word
         enabled = []
         if cfg.get("random_all"):
             enabled = list(CATEGORIES.keys())
         else:
             enabled = [k for k, v in (cfg.get("categories") or {}).items() if v]
-        cat, word = pick_word(enabled)
-        # roles
+        used = await self._recent_words(chat_id, 40)
+        cat, word = pick_word(enabled, exclude=used)
+        # roles — avoid recent spies when possible
         ids = [int(p["user_id"]) for p in pl]
-        random.shuffle(ids)
         spies_n = int(cfg.get("spies") or 1)
-        spy_ids = set(ids[:spies_n])
+        avoid = await self._recent_spy_ids(chat_id, 5)
+        spy_ids = self._assign_spies(ids, spies_n, avoid)
         for p in pl:
             role = "spy" if int(p["user_id"]) in spy_ids else "citizen"
             await self.db.pool.execute(
                 "UPDATE spy_players SET role=$1, seen_role=FALSE, vote_ask=NULL, vote_target=NULL WHERE game_id=$2 AND user_id=$3",
                 role, game_id, int(p["user_id"]),
             )
-        order = ids[:]
-        random.shuffle(order)
+        # turn order: spy never first when a citizen exists
+        order = self._order_turns(ids, spy_ids)
         await self.db.pool.execute(
             """
             UPDATE spy_games SET phase=$1, secret_word=$2, secret_category=$3,
@@ -1070,10 +1165,19 @@ class SpyGameManager:
                 1 if role == "citizen" else 0,
             )
 
-    async def on_group_text(self, chat_id: int, uid: int, text: str, is_bot: bool = False, display_name: str | None = None) -> bool:
-        """Return True if handled (trigger or leak end)."""
+    async def on_group_text(
+        self,
+        chat_id: int,
+        uid: int,
+        text: str,
+        is_bot: bool = False,
+        display_name: str | None = None,
+        message_id: int | None = None,
+    ) -> bool:
+        """Return True if handled (trigger, cancel, leak, or deleted claim)."""
         if is_bot or not text:
             return False
+
         if is_spy_cancel(text):
             try:
                 n = await self.cancel_all_in_chat(chat_id)
@@ -1095,16 +1199,29 @@ class SpyGameManager:
                     skip_ad=True,
                 )
             return True
+
+        g = await self.active_game(chat_id)
+        phase = (g or {}).get("phase")
+
+        # During active play: delete public spy-role spoilers fast
+        if g and phase in (PH_LOBBY, PH_REVEAL, PH_TALK, PH_VOTE_ASK, PH_VOTING):
+            if is_role_claim_text(text):
+                if message_id:
+                    try:
+                        await self.api.delete_message(int(chat_id), int(message_id))
+                    except Exception:
+                        log.debug("spy claim delete failed", exc_info=True)
+                return True
+
         if is_spy_trigger(text):
             await self.open_menu(chat_id, uid, (display_name or str(uid))[:40])
             return True
-        g = await self.active_game(chat_id)
-        if not g or g.get("phase") not in (PH_TALK, PH_VOTE_ASK, PH_REVEAL, PH_VOTING):
+
+        if not g or phase not in (PH_TALK, PH_VOTE_ASK, PH_REVEAL, PH_VOTING):
             return False
         word = g.get("secret_word")
         if not word:
             return False
-        # only players
         row = await self.db.pool.fetchrow(
             "SELECT role FROM spy_players WHERE game_id=$1 AND user_id=$2",
             g["game_id"], int(uid),
@@ -1113,7 +1230,6 @@ class SpyGameManager:
             return False
         if not word_leaked(text, word):
             return False
-        # end game by leak
         role = row.get("role")
         pl = await self.players(g["game_id"])
         names = {int(p["user_id"]): p.get("display_name") for p in pl}
@@ -1137,3 +1253,4 @@ class SpyGameManager:
         )
         await self.bot.safe_send(chat_id, body, parse_mode=None, skip_ad=True)
         return True
+
