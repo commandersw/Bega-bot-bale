@@ -18,6 +18,11 @@ TRIGGERS = {
     "spy", "jasos", "جاسوس", "اسپای", "بازی جاسوس", "جاسوس بازی", "حاسوس",
 }
 
+CANCEL_TRIGGERS = {
+    "لغو", "لغو جاسوس", "لغوجاسوس", "پایان", "پایان جاسوس", "پایانجاسوس",
+    "cancel", "cancel spy", "end spy", "end",
+}
+
 MENU_TTL = 60
 VOTE_TTL = 30
 MAX_PLAYERS = 30
@@ -57,6 +62,19 @@ def is_spy_trigger(text: str) -> bool:
     # collapse spaces
     n2 = n.replace(" ", "")
     for tr in TRIGGERS:
+        if tr.replace(" ", "") == n2:
+            return True
+    return False
+
+
+def is_spy_cancel(text: str) -> bool:
+    n = _norm_fa(text)
+    if not n:
+        return False
+    if n in CANCEL_TRIGGERS:
+        return True
+    n2 = n.replace(" ", "")
+    for tr in CANCEL_TRIGGERS:
         if tr.replace(" ", "") == n2:
             return True
     return False
@@ -207,7 +225,7 @@ class SpyGameManager:
         if existing:
             await self.bot.safe_send(
                 chat_id,
-                "⚠️ در این گروه یک بازی جاسوس فعال است. اول آن را تمام یا لغو کنید.",
+                "⚠️ در این گروه یک بازی جاسوس فعال است. اول آن را تمام یا لغو کنید.\nبرای لغو یا تمام کردن بازی در گروه بنویس:\nلغو | لغو جاسوس | پایان | پایان جاسوس",
                 parse_mode=None,
             )
             return
@@ -515,10 +533,36 @@ class SpyGameManager:
                 await self.bot.safe_edit(chat_id, int(mid), "❌ لابی/بازی جاسوس لغو شد.", None)
             except Exception:
                 pass
-        try:
-            await self.api.delete_message(chat_id, int(mid))
-        except Exception:
-            pass
+            try:
+                await self.api.delete_message(chat_id, int(mid))
+            except Exception:
+                pass
+
+    async def cancel_all_in_chat(self, chat_id: int) -> int:
+        """Cancel every non-ended spy game in this group. Returns count cancelled."""
+        await self.ensure_tables()
+        rows = await self.db.pool.fetch(
+            """
+            SELECT game_id, main_message_id, lobby_message_id FROM spy_games
+            WHERE chat_id=$1 AND phase NOT IN ('ended','cancelled')
+            """,
+            int(chat_id),
+        )
+        n = 0
+        for r in rows or []:
+            gid = r["game_id"]
+            mid = r.get("main_message_id") or r.get("lobby_message_id")
+            await self._cancel_game(gid, int(chat_id), int(mid) if mid else None)
+            n += 1
+        # safety: mark any leftover active rows cancelled
+        await self.db.pool.execute(
+            """
+            UPDATE spy_games SET phase=$1, updated_at=NOW()
+            WHERE chat_id=$2 AND phase NOT IN ('ended','cancelled')
+            """,
+            PH_CANCELLED, int(chat_id),
+        )
+        return n
 
     async def _lobby_text(self, game_id: str, cfg: dict) -> str:
         pl = await self.players(game_id)
@@ -1030,6 +1074,27 @@ class SpyGameManager:
         """Return True if handled (trigger or leak end)."""
         if is_bot or not text:
             return False
+        if is_spy_cancel(text):
+            try:
+                n = await self.cancel_all_in_chat(chat_id)
+            except Exception:
+                log.exception("spy cancel_all")
+                n = 0
+            if n:
+                await self.bot.safe_send(
+                    chat_id,
+                    f"❌ بازی جاسوس لغو/تمام شد. ({n} بازی)",
+                    parse_mode=None,
+                    skip_ad=True,
+                )
+            else:
+                await self.bot.safe_send(
+                    chat_id,
+                    "ℹ️ بازی جاسوس فعالی در این گروه نیست.",
+                    parse_mode=None,
+                    skip_ad=True,
+                )
+            return True
         if is_spy_trigger(text):
             await self.open_menu(chat_id, uid, (display_name or str(uid))[:40])
             return True
