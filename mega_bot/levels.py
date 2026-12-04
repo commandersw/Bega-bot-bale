@@ -6,7 +6,7 @@ from typing import Any
 
 MAX_LEVEL = 200
 # Economy: every N valid messages → 1 XP
-MESSAGES_PER_XP = 2
+MESSAGES_PER_XP = 1
 XP_PER_GRANT = 1
 # Spam: if user sends this many messages within the window, grant no XP
 SPAM_WINDOW_SEC = 60.0
@@ -23,7 +23,8 @@ def xp_to_next(level: int) -> int:
         level = 1
     if level >= MAX_LEVEL:
         return 0
-    return int(round(100 * (level ** 1.8)))
+    # Faster early levels: ~40 * L^1.35 (was 100 * L^1.8)
+    return max(15, int(round(40 * (level ** 1.35))))
 
 
 def cumulative_xp_for_level(level: int) -> int:

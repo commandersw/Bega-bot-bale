@@ -382,6 +382,22 @@ class Database:
             await conn.execute("ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS goodbye_enabled BOOLEAN NOT NULL DEFAULT TRUE")
             await conn.execute("ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS goodbye_text TEXT")
             await conn.execute("ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS goodbye_varied BOOLEAN NOT NULL DEFAULT TRUE")
+            
+            await conn.execute("""
+            CREATE TABLE IF NOT EXISTS group_seen_members (
+              chat_id BIGINT NOT NULL,
+              user_id BIGINT NOT NULL,
+              first_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+              last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+              PRIMARY KEY (chat_id, user_id)
+            )
+            """)
+            await conn.execute('CREATE INDEX IF NOT EXISTS group_seen_members_chat_idx ON group_seen_members (chat_id, last_seen_at DESC)')
+            try:
+                await conn.execute('ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS bot_joined_at TIMESTAMPTZ')
+            except Exception:
+                pass
+
             await conn.execute('''CREATE TABLE IF NOT EXISTS group_auto_messages (
   id BIGSERIAL PRIMARY KEY,
   chat_id BIGINT NOT NULL,
@@ -2366,6 +2382,74 @@ class Database:
                     # table may not exist yet on older DBs
                     continue
         return await self._users_by_ids(sorted(ids))
+
+
+    async def touch_group_seen_member(self, chat_id: int, user_id: int) -> None:
+        """Record that user was seen in group after bot presence (for tag roster)."""
+        if not chat_id or not user_id:
+            return
+        async with self._pool().acquire() as c:
+            await c.execute(
+                """
+                INSERT INTO group_seen_members (chat_id, user_id, first_seen_at, last_seen_at)
+                VALUES ($1,$2,NOW(),NOW())
+                ON CONFLICT (chat_id, user_id) DO UPDATE SET last_seen_at=NOW()
+                """,
+                int(chat_id), int(user_id),
+            )
+
+    async def ensure_bot_joined_at(self, chat_id: int) -> None:
+        """Set bot_joined_at once when we first observe this group."""
+        async with self._pool().acquire() as c:
+            try:
+                await c.execute(
+                    """
+                    UPDATE group_settings SET bot_joined_at = COALESCE(bot_joined_at, NOW())
+                    WHERE chat_id=$1
+                    """,
+                    int(chat_id),
+                )
+                # insert empty settings row if missing
+                await c.execute(
+                    """
+                    INSERT INTO group_settings (chat_id, bot_joined_at)
+                    VALUES ($1, NOW())
+                    ON CONFLICT (chat_id) DO UPDATE
+                    SET bot_joined_at = COALESCE(group_settings.bot_joined_at, EXCLUDED.bot_joined_at)
+                    """,
+                    int(chat_id),
+                )
+            except Exception:
+                pass
+
+    async def list_taggable_group_members(self, chat_id: int) -> list[dict]:
+        """Members seen since bot tracks the group (preferred for global tag)."""
+        async with self._pool().acquire() as c:
+            try:
+                rows = await c.fetch(
+                    """
+                    SELECT s.user_id, u.username, u.first_name
+                    FROM group_seen_members s
+                    LEFT JOIN users u ON u.user_id = s.user_id
+                    WHERE s.chat_id=$1
+                    ORDER BY s.last_seen_at DESC
+                    LIMIT 500
+                    """,
+                    int(chat_id),
+                )
+                if rows:
+                    return [
+                        {
+                            'user_id': int(r['user_id']),
+                            'username': r.get('username'),
+                            'first_name': r.get('first_name') or f"user{r['user_id']}",
+                        }
+                        for r in rows
+                    ]
+            except Exception:
+                pass
+        # fallback legacy known members
+        return await self.list_known_group_members(chat_id)
 
     async def list_known_group_members(self, chat_id: int) -> list[dict]:
         """All users ever recorded in this group (not a full membership list)."""

@@ -968,6 +968,11 @@ class MegaBot:
             try:
                 uname = (user.get('first_name') or user.get('name') or '')[:80]
                 grant_xp = not self._is_xp_spam(chat_id, uid)
+                try:
+                    await self.db.ensure_bot_joined_at(chat_id)
+                    await self.db.touch_group_seen_member(chat_id, uid)
+                except Exception:
+                    pass
                 act = await self.db.record_activity_xp(
                     chat_id, uid,
                     grant_xp=grant_xp,
@@ -1654,15 +1659,21 @@ class MegaBot:
         except Exception:
             log.warning('learned lookup failed chat=%s', chat_id)
 
-        # Interaction (emoji reactions + social auto-replies): OFF by default; group lock "interaction"
-        interaction_on = True
+        # Interaction (emoji reactions + social auto-replies): OFF by default.
+        # Enable only via group lock «تعامل» (security.interaction = true).
+        interaction_on = False
         if is_group:
             try:
                 gs = await self.db.get_group_settings(chat_id)
-                interaction_on = bool((gs.get('security') or {}).get('interaction', False))
+                sec = gs.get('security') or {}
+                mod = gs.get('moderation') or {}
+                interaction_on = bool(sec.get('interaction', mod.get('interaction', False)))
             except Exception:
                 interaction_on = False
-        if not interaction_on and is_group:
+        else:
+            # private chat: keep light social replies
+            interaction_on = True
+        if not interaction_on:
             return
 
         # Emoji-only: single emoji reply, no text. Rate-limited per user.
@@ -3044,6 +3055,10 @@ class MegaBot:
         if self._is_channel_chat(chat):
             return
         members = msg.get('new_chat_members') or []
+        try:
+            await self.db.ensure_bot_joined_at(int(chat.get('id') or 0))
+        except Exception:
+            pass
         chat_id = int(chat.get('id') or 0)
         if not chat_id or not members:
             return
@@ -3216,6 +3231,10 @@ class MegaBot:
         if not muid or not self._member_event_ok(chat_id, muid, 'leave'):
             return
         try:
+            try:
+                await self.db.touch_group_seen_member(int(chat.get('id') or 0), int((m or {}).get('id') or 0))
+            except Exception:
+                pass
             await self.db.upsert_user(left)
         except Exception:
             pass
@@ -4629,21 +4648,20 @@ class MegaBot:
     _tag_ops: dict[int, float] = {}  # chat_id -> last run ts (anti double-run)
 
     def _tag_mention_token(self, user: dict) -> str | None:
-        """Build a Bale-compatible mention token. Prefer @username; else [name](uid:id)."""
+        """Build a real mention for Bale (HTML text_mention / @username)."""
         uid = int(user.get('user_id') or user.get('id') or 0)
         if not uid:
             return None
         if self.bot_id and uid == self.bot_id:
             return None
-        if uid == OWNER_ID:
-            pass  # owner can be tagged
         uname = (user.get('username') or '').strip().lstrip('@')
-        if uname and uname.lower() not in ('channel', 'group', 'bot'):
-            return f'@{uname}'
-        name = (user.get('first_name') or user.get('name') or '').strip() or f'user{uid}'
-        # strip markdown-breaking chars for link label
-        safe = self._md_escape_name(name)[:40]
-        return f'[{safe}](uid:{uid})'
+        name = (user.get('first_name') or user.get('name') or '').strip() or (f'@{uname}' if uname else f'user{uid}')
+        # Escape HTML in label
+        safe = (
+            name.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
+        )[:40]
+        # Prefer clickable user mention (works without public username)
+        return f'<a href="tg://user?id={uid}">{safe}</a>'
 
     async def _cmd_tag_start(self, chat_id: int, uid: int, msg: dict) -> None:
         if not await self._require_group_admin(chat_id, uid):
@@ -4709,7 +4727,7 @@ class MegaBot:
             if action == 'active':
                 members = await self.db.list_active_users_24h(group_id)
             else:
-                members = await self.db.list_known_group_members(group_id)
+                members = await self.db.list_taggable_group_members(group_id)
         except Exception as exc:
             log.exception('tag member list failed')
             await self.safe_edit(
@@ -4747,21 +4765,22 @@ class MegaBot:
             return
 
         # Chunk by character limit (~3500 safe for Bale)
-        max_len = 3500
+        max_len = 3200
+        max_n = 12
         chunks: list[str] = []
         buf: list[str] = []
         size = 0
         for tok in tokens:
-            add = len(tok) + (1 if buf else 0)
-            if buf and size + add > max_len:
-                chunks.append(' '.join(buf))
+            add = len(tok) + (2 if buf else 0)
+            if buf and (size + add > max_len or len(buf) >= max_n):
+                chunks.append('  '.join(buf))
                 buf = [tok]
                 size = len(tok)
             else:
                 buf.append(tok)
                 size += add
         if buf:
-            chunks.append(' '.join(buf))
+            chunks.append('  '.join(buf))
 
         sent_ok = 0
         sent_fail = 0
@@ -4769,13 +4788,12 @@ class MegaBot:
             header = f'📢 تگ ({kind_label}) — بخش {i + 1}/{len(chunks)}\n\n' if len(chunks) > 1 else f'📢 تگ ({kind_label})\n\n'
             text = header + chunk
             try:
-                # Markdown for [name](uid:…) tokens; @username is fine either way
-                r = await self.safe_send(chat_id, text, parse_mode='Markdown', permanent=True)
+                # HTML text mentions (tg://user?id=) — real notifications when API supports them
+                r = await self.safe_send(chat_id, text, parse_mode='HTML', permanent=True)
                 if r:
                     sent_ok += 1
                 else:
                     sent_fail += 1
-                    # retry plain
                     r2 = await self.safe_send(chat_id, text, parse_mode=None, permanent=True)
                     if r2:
                         sent_ok += 1
@@ -4789,8 +4807,8 @@ class MegaBot:
         note = ''
         if action == 'all':
             note = (
-                '\n\nℹ️ تگ سراسری فقط شامل اعضای *شناخته‌شده توسط ربات* است '
-                '(نه لزوماً همهٔ اعضای گروه). API بله فهرست کامل اعضا را در اختیار نمی‌گذارد.'
+                '\n\nℹ️ تگ سراسری شامل کاربرانی است که از زمان حضور ربات در گروه '
+                'پیام داده‌اند یا عضو شده‌اند (API بله فهرست کامل اعضا را نمی‌دهد).'
             )
         summary = (
             f'✅ عملیات تگ تمام شد.\n'
