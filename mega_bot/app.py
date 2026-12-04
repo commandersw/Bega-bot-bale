@@ -4648,20 +4648,19 @@ class MegaBot:
     _tag_ops: dict[int, float] = {}  # chat_id -> last run ts (anti double-run)
 
     def _tag_mention_token(self, user: dict) -> str | None:
-        """Build a real mention for Bale (HTML text_mention / @username)."""
+        """Build @username mention for tag (plain text, works as tag in Bale)."""
         uid = int(user.get('user_id') or user.get('id') or 0)
         if not uid:
             return None
         if self.bot_id and uid == self.bot_id:
             return None
         uname = (user.get('username') or '').strip().lstrip('@')
-        name = (user.get('first_name') or user.get('name') or '').strip() or (f'@{uname}' if uname else f'user{uid}')
-        # Escape HTML in label
-        safe = (
-            name.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
-        )[:40]
-        # Prefer clickable user mention (works without public username)
-        return f'<a href="tg://user?id={uid}">{safe}</a>'
+        if not uname:
+            return None  # بدون یوزرنیم قابل تگ با @ نیست
+        if uname.lower() in ('channel', 'group', 'bot'):
+            return None
+        # فقط @یوزرنیم — نه اسم نمایشی
+        return f'@{uname}'
 
     async def _cmd_tag_start(self, chat_id: int, uid: int, msg: dict) -> None:
         if not await self._require_group_admin(chat_id, uid):
@@ -4753,34 +4752,30 @@ class MegaBot:
 
         if not tokens:
             msg = (
-                'ℹ️ هیچ کاربر قابل‌تگی پیدا نشد.\n'
-                if action == 'active'
-                else 'ℹ️ عضو شناخته‌شده‌ای برای تگ در دیتابیس نیست.\n'
-            )
-            msg += (
-                'ربات فقط کسانی را می‌تواند تگ کند که قبلاً در این گروه فعالیتشان ثبت شده '
-                'و شناسه معتبر دارند. فهرست کامل اعضای گروه از API بله در دسترس نیست.'
+                'ℹ️ هیچ @یوزرنیمی برای تگ پیدا نشد.\n'
+                'فقط کاربرانی که در بله «نام کاربری (@)» دارند تگ می‌شوند.\n'
+                'اگر کسی یوزرنیم ندارد، در لیست تگ نمی‌آید.\n'
+                'همچنین فقط اعضای دیده‌شده توسط ربات (پیام/عضویت پس از حضور ربات) لحاظ می‌شوند.'
             )
             await self.safe_edit(chat_id, message_id, msg, inline([[('✖️ بستن', 'close')]]))
             return
 
-        # Chunk by character limit (~3500 safe for Bale)
-        max_len = 3200
-        max_n = 12
+        # Pack as many @usernames as fit in one message; overflow → next messages
+        max_len = 3500  # leave room for header
         chunks: list[str] = []
         buf: list[str] = []
         size = 0
         for tok in tokens:
-            add = len(tok) + (2 if buf else 0)
-            if buf and (size + add > max_len or len(buf) >= max_n):
-                chunks.append('  '.join(buf))
+            add = len(tok) + (1 if buf else 0)  # single space between tags
+            if buf and size + add > max_len:
+                chunks.append(' '.join(buf))
                 buf = [tok]
                 size = len(tok)
             else:
                 buf.append(tok)
                 size += add
         if buf:
-            chunks.append('  '.join(buf))
+            chunks.append(' '.join(buf))
 
         sent_ok = 0
         sent_fail = 0
@@ -4788,16 +4783,12 @@ class MegaBot:
             header = f'📢 تگ ({kind_label}) — بخش {i + 1}/{len(chunks)}\n\n' if len(chunks) > 1 else f'📢 تگ ({kind_label})\n\n'
             text = header + chunk
             try:
-                # HTML text mentions (tg://user?id=) — real notifications when API supports them
-                r = await self.safe_send(chat_id, text, parse_mode='HTML', permanent=True)
+                # Plain @username tags — no Markdown/HTML so @id stays intact
+                r = await self.safe_send(chat_id, text, parse_mode=None, permanent=True)
                 if r:
                     sent_ok += 1
                 else:
                     sent_fail += 1
-                    r2 = await self.safe_send(chat_id, text, parse_mode=None, permanent=True)
-                    if r2:
-                        sent_ok += 1
-                        sent_fail -= 1
             except Exception:
                 log.exception('tag chunk send failed')
                 sent_fail += 1
