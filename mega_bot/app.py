@@ -21,6 +21,7 @@ from . import time_literary as time_mod
 from . import hafez_content as hafez_mod
 from . import jokes_content as jokes_mod
 from . import stats_dashboard as dash
+from .spy_game import SpyGameManager, is_spy_trigger
 from config import OWNER_ID, BOT_VERSION, SUPPORT_TEXT, DONATION_TEXT
 
 log = logging.getLogger(__name__)
@@ -55,6 +56,7 @@ class MegaBot:
         self.offset: int | None = None
         self.states: dict[int, dict[str, Any]] = {}
         self.game_cache: dict[str, dict[str, Any]] = {}
+        self.spy = SpyGameManager(self)
         # Strong refs so update tasks are not GC'd under load (esp. after admin promotion).
         self._bg_tasks: set[asyncio.Task] = set()
         self._bot_member_status: dict[int, str] = {}
@@ -741,6 +743,18 @@ class MegaBot:
                 parse_mode=None,
             )
             return
+
+        # Spy game triggers + secret-word leak detection (groups only)
+        if is_group and text and uid:
+            try:
+                if not hasattr(self, 'spy'):
+                    self.spy = SpyGameManager(self)
+                uname = (user.get('first_name') or user.get('username') or str(uid))[:40]
+                handled = await self.spy.on_group_text(chat_id, int(uid), text, is_bot=False, display_name=uname)
+                if handled:
+                    return
+            except Exception:
+                log.exception('spy on_group_text')
 
 
         # Force-join add flows (owner / group admin)
@@ -1791,6 +1805,22 @@ class MegaBot:
             'CALLBACK data=%r chat=%s type=%r uid=%s mid=%s',
             data[:64], chat_id, chat.get('type'), uid, message_id,
         )
+
+
+        # Spy game callbacks
+        if data.startswith('spy:'):
+            try:
+                if not hasattr(self, 'spy'):
+                    self.spy = SpyGameManager(self)
+                self._current_callback_id = callback_id
+                await self.spy.handle_callback(query)
+            except Exception:
+                log.exception('spy callback')
+                try:
+                    await self._cb_alert(callback_id, 'خطا در بازی جاسوس')
+                except Exception:
+                    pass
+            return
 
         # Whisper callbacks must answer with alert text themselves (body must not go to group).
         if data.startswith('wh:'):
