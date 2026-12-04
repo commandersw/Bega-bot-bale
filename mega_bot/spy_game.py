@@ -88,7 +88,7 @@ def word_leaked(message: str, secret: str) -> bool:
 
 def default_settings() -> dict:
     return {
-        "citizens": 3,
+        "citizens": 2,
         "spies": 1,
         "time_min": 5,
         "categories": {k: True for k in CATEGORIES},
@@ -276,7 +276,7 @@ class SpyGameManager:
             "جاسوس‌ها کلمه را نمی‌دانند و باید خود را پنهان کنند یا از حرف دیگران حدس بزنند.\n\n"
             "1️⃣ ورود: در گروه بنویسید جاسوس / spy\n"
             "2️⃣ تنظیم تعداد شهروند، جاسوس، زمان و دسته‌بندی کلمات\n"
-            "3️⃣ شروع لابی و پیوستن بازیکنان (حداقل ۳ نفر)\n"
+            "3️⃣ شروع لابی و پیوستن بازیکنان (حداقل ۳ نفر (۲ شهروند + ۱ جاسوس))\n"
             "4️⃣ مشاهده نقش با دکمه (فقط برای خودتان / پاپ‌آپ)\n"
             "5️⃣ نوبت صحبت — بدون گفتن کلمه اصلی!\n"
             "6️⃣ رأی برای ادامه یا رفتن به رأی‌گیری\n"
@@ -298,7 +298,7 @@ class SpyGameManager:
 
     def _settings_kb(self, game_id: str, cfg: dict) -> dict:
         return self.kb([
-            [("👥 شهروندان: " + str(cfg.get("citizens", 3)), self.cb(game_id, "cit", "cycle"))],
+            [("👥 شهروندان: " + str(cfg.get("citizens", 2)), self.cb(game_id, "cit", "cycle"))],
             [("🕵️ جاسوس‌ها: " + str(cfg.get("spies", 1)), self.cb(game_id, "spy", "cycle"))],
             [("⏱ زمان: " + str(cfg.get("time_min", 5)) + " دقیقه", self.cb(game_id, "time", "cycle"))],
             [("🏷 دسته‌بندی‌ها", self.cb(game_id, "cats"))],
@@ -371,8 +371,8 @@ class SpyGameManager:
                 return True
 
             if action == "cit" and extra[:1] == ["cycle"]:
-                n = int(cfg.get("citizens") or 3)
-                n = 1 if n >= MAX_CITIZENS else n + 1
+                n = int(cfg.get("citizens") or 2)
+                n = 2 if n >= MAX_CITIZENS else n + 1
                 if n + int(cfg.get("spies") or 1) > MAX_PLAYERS:
                     n = 1
                 cfg["citizens"] = n
@@ -433,7 +433,7 @@ class SpyGameManager:
                 cit = int(cfg.get("citizens") or 0)
                 sp = int(cfg.get("spies") or 0)
                 if cit < 1 or sp < 1 or cit + sp < MIN_PLAYERS or cit + sp > MAX_PLAYERS:
-                    await self.bot._cb_alert(cb_id, f"تعداد نامعتبر. حداقل {MIN_PLAYERS} بازیکن (حداقل ۱ شهروند و ۱ جاسوس).")
+                    await self.bot._cb_alert(cb_id, f"تعداد نامعتبر. حداقل {MIN_PLAYERS} بازیکن (پیش‌فرض و حداقل پیشنهادی: ۲ شهروند و ۱ جاسوس).")
                     return True
                 await self.bot._cb_ack(cb_id)
                 await self._open_lobby(game_id, chat_id, uid, name, cfg)
