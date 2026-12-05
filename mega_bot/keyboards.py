@@ -156,7 +156,11 @@ def menu_page(items: list[tuple[str, str]], page: int, prefix: str, back: str = 
 
 
 def main_admin_menu(owner: bool = False) -> dict:
-    items = [
+    items = []
+    if owner:
+        # صفحه اول /owner — لاگ‌ها همیشه دیده شود
+        items.append(('📋 لاگ‌ها', 'olog:panel'))
+    items += [
         ('📈 گزارش عملکرد', 'adm:stats'),
         ('🔎 یافتن کاربر', 'adm:search:user'),
         ('🔎 یافتن گروه', 'adm:search:group'),
@@ -169,7 +173,6 @@ def main_admin_menu(owner: bool = False) -> dict:
             ('🌑 ویرایش هویت مگا', 'own:about'),
             ('🧑‍💻 ویرایش سازندگان', 'own:team'),
             ('⚙️ مرکز کنترل مالک', 'own:settings'),
-            ('📋 مدیریت لاگ‌ها', 'olog:panel'),
         ]
     return menu_page(items, 0, 'admin', 'home')
 

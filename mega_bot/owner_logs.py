@@ -77,14 +77,14 @@ class OwnerLogs:
 
     async def panel_text_kb(self) -> tuple[str, dict]:
         await self.ensure_tables()
-        lines = ["📋 مدیریت لاگ‌ها", ""]
+        lines = ["📋 لاگ‌ها", "هر مورد را جداگانه روشن یا خاموش کنید:", ""]
         rows = []
         for key, label in KEYS:
             on = await self.is_enabled(key)
             mark = "🟢 فعال" if on else "🔴 غیرفعال"
             lines.append(f"{label}: {mark}")
             rows.append([(f"{label} — {'خاموش' if on else 'روشن'}", f"olog:tog:{key}")])
-        rows.append([("↩️ بازگشت", "admin:page:0"), ("✖️ بستن", "close")])
+        rows.append([("↩️ بازگشت به /owner", "admin:page:0"), ("✖️ بستن", "close")])
         from .keyboards import inline
         return "\n".join(lines), inline(rows)
 
