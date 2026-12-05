@@ -22,6 +22,9 @@ from . import hafez_content as hafez_mod
 from . import jokes_content as jokes_mod
 from . import stats_dashboard as dash
 from .spy_game import SpyGameManager, is_spy_trigger
+from .anonymous import AnonymousService
+from .owner_logs import OwnerLogs
+from .channel_mod import ChannelMod
 from config import OWNER_ID, BOT_VERSION, SUPPORT_TEXT, DONATION_TEXT
 
 log = logging.getLogger(__name__)
@@ -57,6 +60,9 @@ class MegaBot:
         self.states: dict[int, dict[str, Any]] = {}
         self.game_cache: dict[str, dict[str, Any]] = {}
         self.spy = SpyGameManager(self)
+        self.anon = AnonymousService(self)
+        self.owner_logs = OwnerLogs(self)
+        self.channel_mod = ChannelMod(self)
         # Strong refs so update tasks are not GC'd under load (esp. after admin promotion).
         self._bg_tasks: set[asyncio.Task] = set()
         self._bot_member_status: dict[int, str] = {}
@@ -639,6 +645,16 @@ class MegaBot:
         elif 'callback_query' in update:
             await self.on_callback(update['callback_query'])
         elif 'my_chat_member' in update:
+            try:
+                mcm = update['my_chat_member']
+                chat = mcm.get('chat') or {}
+                ns = ((mcm.get('new_chat_member') or {}).get('status') or '')
+                if ns in ('member', 'administrator', 'restricted') and chat.get('type') in ('group','supergroup'):
+                    if not hasattr(self, 'owner_logs'):
+                        self.owner_logs = OwnerLogs(self)
+                    await self.owner_logs.notify_new_group(chat)
+            except Exception:
+                log.debug('new group log', exc_info=True)
             await self.on_my_chat_member(update['my_chat_member'])
         elif 'chat_member' in update:
             await self.on_chat_member(update['chat_member'])
@@ -744,6 +760,22 @@ class MegaBot:
             )
             return
 
+        # Channel/group comment moderation filters
+        if is_group and uid and uid != OWNER_ID:
+            try:
+                if not hasattr(self, 'channel_mod'):
+                    self.channel_mod = ChannelMod(self)
+                reason = await self.channel_mod.check_message(chat_id, uid, text or '', msg)
+                if reason:
+                    await self.channel_mod.log_violation(chat_id, uid, reason, (text or '')[:120])
+                    try:
+                        await self.api.delete_message(chat_id, int(msg.get('message_id') or 0))
+                    except Exception:
+                        pass
+                    return
+            except Exception:
+                log.exception('channel_mod check')
+
         # Spy game triggers + secret-word leak detection (groups only)
         if is_group and text and uid:
             try:
@@ -757,6 +789,31 @@ class MegaBot:
             except Exception:
                 log.exception('spy on_group_text')
 
+
+        if not is_group and text.strip() in ('مدیریت کامنت کانال', 'مدیریت کامنت', '/channelmod'):
+            # owner configures for a channel id: ask
+            if uid == OWNER_ID or True:
+                await self.safe_send(
+                    chat_id,
+                    '💬 برای تنظیم مدیریت کامنت، شناسه عددی کانال یا گروه بحث را بفرستید.\n'
+                    'یا در خود گروه/کانال (اگر ربات عضو است) دستور را بزنید.',
+                    parse_mode=None,
+                )
+                if not hasattr(self, 'channel_mod'):
+                    self.channel_mod = ChannelMod(self)
+                self.channel_mod._pending_cfg = getattr(self.channel_mod, '_pending_cfg', set())
+                self.channel_mod._pending_cfg.add(int(uid))
+                return
+
+        # Anonymous messaging (private)
+        if not is_group and uid:
+            try:
+                if not hasattr(self, 'anon'):
+                    self.anon = AnonymousService(self)
+                if await self.anon.handle_private_message(uid, chat_id, msg, text or ''):
+                    return
+            except Exception:
+                log.exception('anon handle_private')
 
         # Force-join add flows (owner / group admin)
         st = self.states.get(uid) or {}
@@ -839,6 +896,13 @@ class MegaBot:
 
         try:
             await asyncio.wait_for(self.db.upsert_user(user), timeout=3.0)
+            try:
+                if not is_group and (text or '').startswith('/start'):
+                    if not hasattr(self, 'owner_logs'):
+                        self.owner_logs = OwnerLogs(self)
+                    await self.owner_logs.notify_new_user(user)
+            except Exception:
+                log.debug('owner new user log', exc_info=True)
         except Exception:
             log.warning('upsert_user skipped/failed for %s', uid)
         # تبریک عضو جدید فقط برای اولین پیام در پیوی (نه گروه)
@@ -890,6 +954,13 @@ class MegaBot:
                 raw, api_name = await self.api.get_file_bytes(media_file_id, MAX_INPUT_BYTES)
                 result = await convert_media(raw, media_name or api_name, overlay)
                 await self.api.send_animation_bytes(chat_id, result, 'mega-bot.gif', 'ساخته‌شده با MEGA BOT')
+                try:
+                    if not hasattr(self, 'owner_logs'):
+                        self.owner_logs = OwnerLogs(self)
+                    uname = (user.get('first_name') or user.get('username') or str(uid))
+                    await self.owner_logs.notify_gif(str(uname))
+                except Exception:
+                    log.exception('gif owner log')
             except Exception as exc:
                 log.exception('GIF conversion failed')
                 await self.safe_send(
@@ -1068,6 +1139,19 @@ class MegaBot:
                 return
 
         if text.startswith('/start') or (not is_group and text.strip() in ('استارت', 'start', '/استارت')):
+
+            # Anonymous deep-link: /start TOKEN
+            if not is_group and text.startswith('/start'):
+                parts = text.split(maxsplit=1)
+                if len(parts) > 1:
+                    payload = parts[1].strip()
+                    try:
+                        if not hasattr(self, 'anon'):
+                            self.anon = AnonymousService(self)
+                        if await self.anon.handle_start_payload(uid, chat_id, payload):
+                            return
+                    except Exception:
+                        log.exception('anon start payload')
             if not is_group:
                 first_start = False
                 try:
@@ -1818,6 +1902,32 @@ class MegaBot:
             data[:64], chat_id, chat.get('type'), uid, message_id,
         )
 
+
+        # Anonymous + owner logs + channel mod callbacks
+        if data.startswith('anon:'):
+            try:
+                if not hasattr(self, 'anon'):
+                    self.anon = AnonymousService(self)
+                await self.anon.handle_callback(query)
+            except Exception:
+                log.exception('anon callback')
+            return
+        if data.startswith('olog:'):
+            try:
+                if not hasattr(self, 'owner_logs'):
+                    self.owner_logs = OwnerLogs(self)
+                await self.owner_logs.handle_callback(query)
+            except Exception:
+                log.exception('olog callback')
+            return
+        if data.startswith('chmod:'):
+            try:
+                if not hasattr(self, 'channel_mod'):
+                    self.channel_mod = ChannelMod(self)
+                await self.channel_mod.handle_callback(query)
+            except Exception:
+                log.exception('chmod callback')
+            return
 
         # Spy game callbacks
         if data.startswith('spy:'):

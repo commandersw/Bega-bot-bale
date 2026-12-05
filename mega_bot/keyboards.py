@@ -2,6 +2,7 @@ from __future__ import annotations
 
 USER_KEYBOARD = {
     'keyboard': [
+        [{'text': '🕵️ پیام ناشناس'}],
         [{'text': '🛰️ ارتباط با مگا'}, {'text': '💜 پشتیبانی از توسعه'}],
         [{'text': '🧑‍💻 سازندگان مگا'}, {'text': '📊 مرکز اطلاعات'}],
         [{'text': '🧩 امکانات بیشتر'}],
@@ -168,6 +169,7 @@ def main_admin_menu(owner: bool = False) -> dict:
             ('🌑 ویرایش هویت مگا', 'own:about'),
             ('🧑‍💻 ویرایش سازندگان', 'own:team'),
             ('⚙️ مرکز کنترل مالک', 'own:settings'),
+            ('📋 مدیریت لاگ‌ها', 'olog:panel'),
         ]
     return menu_page(items, 0, 'admin', 'home')
 

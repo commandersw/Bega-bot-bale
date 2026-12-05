@@ -291,6 +291,12 @@ class SpyGameManager:
             )
         # expire task
         self._tasks[f"exp:{game_id}"] = asyncio.create_task(self._expire_menu(game_id))
+        try:
+            from .owner_logs import OwnerLogs
+            ol = getattr(self.bot, "owner_logs", None) or OwnerLogs(self.bot)
+            await ol.notify_spy_start(host_name or str(host_id), f"chat:{chat_id}")
+        except Exception:
+            log.exception("spy owner log")
 
     async def _expire_menu(self, game_id: str) -> None:
         await asyncio.sleep(MENU_TTL + 1)
