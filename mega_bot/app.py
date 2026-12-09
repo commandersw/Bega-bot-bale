@@ -785,6 +785,62 @@ class MegaBot:
         # Never process the bot's own messages (prevents loops after group replies).
         if user.get('is_bot') or not uid:
             return
+
+        # ---- Early gift-packet locks (before other filters / XP) ----
+        try:
+            chat_type = (chat.get('type') or '').lower()
+            is_grp_early = chat_type in ('group', 'supergroup') or (isinstance(chat_id, int) and chat_id < 0)
+            if is_grp_early and uid and uid != OWNER_ID:
+                gs_g = await self.db.get_group_settings(chat_id)
+                sec_g = (gs_g or {}).get('security') or {}
+                if sec_g.get('antigift') or sec_g.get('antigiftforward'):
+                    is_gift_e = self._message_is_gift_packet(msg)
+                    is_fwd_e = self._message_is_forwarded(msg)
+                    hit_gift = False
+                    reason_g = ''
+                    if is_gift_e and is_fwd_e and (sec_g.get('antigiftforward') or sec_g.get('antigift')):
+                        hit_gift = True
+                        reason_g = 'فوروارد پاکت هدیه'
+                    elif is_gift_e and (not is_fwd_e) and sec_g.get('antigift'):
+                        hit_gift = True
+                        reason_g = 'پاکت هدیه'
+                    if hit_gift:
+                        # skip admins
+                        try:
+                            if await self._has_group_mod_power(chat_id, uid):
+                                hit_gift = False
+                        except Exception:
+                            pass
+                    if hit_gift:
+                        log.info(
+                            'gift lock HIT chat=%s uid=%s reason=%s keys=%s',
+                            chat_id, uid, reason_g, sorted(list(msg.keys()))[:40],
+                        )
+                        mid_e = msg.get('message_id')
+                        try:
+                            self._track_user_message(chat_id, uid, mid_e)
+                        except Exception:
+                            pass
+                        try:
+                            await self._delete_user_recent_messages(
+                                chat_id, uid, int(mid_e) if mid_e else None, extra=3,
+                            )
+                        except Exception:
+                            log.exception('early gift delete')
+                            if mid_e:
+                                try:
+                                    await self.api.delete_message(chat_id, int(mid_e))
+                                except Exception as de:
+                                    log.warning('gift deleteMessage failed: %s', de)
+                        return
+                    # Diagnostic: hollow non-standard messages when gift locks ON
+                    elif not self._message_has_standard_content(msg):
+                        log.info(
+                            'gift lock MISS hollow chat=%s uid=%s keys=%s fwd=%s',
+                            chat_id, uid, sorted(list(msg.keys()))[:50], is_fwd_e,
+                        )
+        except Exception:
+            log.exception('early gift lock path')
         text = (msg.get('text') or msg.get('caption') or '').strip()
         text = self._normalize_command_text(text)
         chat_type = (chat.get('type') or '')
@@ -7446,6 +7502,7 @@ class MegaBot:
         return True
 
 
+
     @staticmethod
     def _message_is_forwarded(msg: dict) -> bool:
         if not isinstance(msg, dict):
@@ -7457,69 +7514,106 @@ class MegaBot:
             or msg.get('forward_origin')
             or msg.get('forward_sender_name')
             or msg.get('is_forward')
+            or msg.get('forward_from_message_id')
         )
 
     @staticmethod
-    def _message_is_gift_packet(msg: dict) -> bool:
-        """Detect Bale gift packet (پاکت هدیه) from Bot API / raw payload heuristics.
-
-        Bale may expose gift packets under several field names depending on client/API
-        version. We check structured fields first, then nested content, then text cues.
-        """
+    def _message_has_standard_content(msg: dict) -> bool:
         if not isinstance(msg, dict):
             return False
-        # Explicit structured fields seen in Bale/aiobale and Bot-API-like payloads
+        for k in (
+            'text', 'caption', 'photo', 'video', 'video_note', 'animation',
+            'document', 'audio', 'voice', 'sticker', 'contact', 'poll',
+            'location', 'venue', 'dice', 'game', 'story',
+        ):
+            if msg.get(k):
+                return True
+        return False
+
+    @staticmethod
+    def _message_is_gift_packet(msg: dict) -> bool:
+        """Aggressive Bale gift-packet detection for Bot API updates."""
+        if not isinstance(msg, dict):
+            return False
         direct_keys = (
             'gift', 'gift_packet', 'giftPacket', 'gift_packet_message',
             'gold_gift_packet', 'goldGiftPacket', 'pakat', 'packet',
-            'gift_info', 'unique_gift', 'uniqueGift',
+            'gift_info', 'unique_gift', 'uniqueGift', 'gift_id', 'giftId',
+            'gift_packet_id', 'giftPacketId', 'giftpacket', 'GiftPacket',
         )
         for k in direct_keys:
             v = msg.get(k)
-            if v is not None and v is not False and v != '' and v != 0 and v != {}:
+            if v is not None and v is not False and v != '' and v != 0 and v != {} and v != []:
                 return True
-        # content / service_message nested
-        for nest_key in ('content', 'service_message', 'service', 'message_content'):
+        inv = msg.get('invoice')
+        if isinstance(inv, dict):
+            title = str(inv.get('title') or inv.get('description') or '').lower()
+            if any(x in title for x in ('پاکت', 'gift', 'هدیه', 'packet', 'طلا')):
+                return True
+        for nest_key in ('content', 'service_message', 'service', 'message_content', 'payload'):
             nest = msg.get(nest_key)
             if isinstance(nest, dict):
                 for k in direct_keys:
                     v = nest.get(k)
-                    if v is not None and v is not False and v != '' and v != {}:
+                    if v is not None and v is not False and v != '' and v != 0 and v != {}:
                         return True
                 ntype = str(nest.get('type') or nest.get('@type') or nest.get('content_type') or '').lower()
-                if any(x in ntype for x in ('gift', 'pakat', 'packet', 'goldgift')):
+                if any(x in ntype for x in ('gift', 'pakat', 'packet', 'goldgift', 'giftpacket')):
                     return True
-        # content_type / type on root
         for tk in ('content_type', 'type', 'message_type', '@type'):
-            t = str(msg.get(tk) or '').lower()
-            if any(x in t for x in ('gift', 'pakat', 'packet', 'goldgift', 'giftpacket')):
+            tval = str(msg.get(tk) or '').lower()
+            if any(x in tval for x in ('gift', 'pakat', 'packet', 'goldgift', 'giftpacket')):
                 return True
-        # Inline keyboard / button labels typical of gift packets
-        for rm_key in ('reply_markup', 'inline_keyboard'):
-            rm = msg.get(rm_key)
-            if rm is None:
-                continue
-            blob = str(rm).lower()
-            if any(x in blob for x in ('پاکت', 'باز کردن پاکت', 'gift packet', 'open gift', 'دریافت هدیه')):
+        try:
+            import json as _json
+            raw = _json.dumps(msg, ensure_ascii=False, default=str).lower()
+        except Exception:
+            raw = str(msg).lower()
+        markers = (
+            'giftpacket', 'gift_packet', 'goldgift', 'gold_gift',
+            'gift_packet_id', 'giftpacketid', 'opengift', 'open_gift',
+            'sendgift', 'پاکت هدیه', 'پاکت‌هدیه', 'پاکت طلا',
+            'باز کردن پاکت', 'بازکردن پاکت', 'gift packet',
+        )
+        if any(m in raw for m in markers):
+            return True
+        rm = msg.get('reply_markup')
+        if rm is not None:
+            rblob = str(rm).lower()
+            if any(x in rblob for x in ('پاکت', 'gift packet', 'open gift', 'باز کردن', 'دریافت هدیه', 'giftpacket')):
                 return True
-        # Text heuristics (service-style captions Bale sometimes attaches)
         body = (msg.get('text') or msg.get('caption') or '') or ''
         if body:
             import re as _re
-            patterns = (
-                r'پاکت\s*هدیه',
-                r'پاکت\s*طلا',
-                r'باز\s*کردن\s*پاکت',
-                r'gift\s*packet',
-                r'gold\s*gift',
-                r'دریافت\s*پاکت',
-            )
-            for p in patterns:
-                if _re.search(p, body, _re.I):
-                    # Avoid false positives on pure discussion: require no long free-form text
-                    # unless structured markers also appear (emoji/money cues)
-                    if len(body) <= 180 or any(ch in body for ch in ('🎁', '🧧', '💰', '🪙')):
-                        return True
+            if _re.search(r'پاکت\s*هدیه|پاکت\s*طلا|باز\s*کردن\s*پاکت|gift\s*packet|gold\s*gift', body, _re.I):
+                return True
+        # Hollow message: no standard content — native gift widgets often look like this
+        has_std = False
+        for k in (
+            'text', 'caption', 'photo', 'video', 'video_note', 'animation',
+            'document', 'audio', 'voice', 'sticker', 'contact', 'poll',
+            'location', 'venue', 'dice', 'game', 'story',
+        ):
+            if msg.get(k):
+                has_std = True
+                break
+        if not has_std:
+            known = {
+                'message_id', 'date', 'chat', 'from', 'sender', 'sender_chat',
+                'message_thread_id', 'is_topic_message', 'edit_date',
+                'reply_to_message', 'via_bot', 'author_signature',
+                'forward_from', 'forward_from_chat', 'forward_from_message_id',
+                'forward_signature', 'forward_sender_name', 'forward_date',
+                'forward_origin', 'is_automatic_forward', 'entities',
+                'caption_entities', 'has_protected_content', 'link_preview_options',
+                'reply_markup', 'is_from_offline',
+            }
+            extra = set(msg.keys()) - known
+            if extra or msg.get('reply_markup') or (
+                msg.get('forward_from') or msg.get('forward_from_chat') or msg.get('forward_date')
+                or msg.get('forward_origin') or msg.get('forward_sender_name')
+            ):
+                return True
         return False
 
     def _track_user_message(self, chat_id: int, uid: int, message_id: int | None) -> None:
