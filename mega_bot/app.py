@@ -83,6 +83,9 @@ class MegaBot:
         self._maintenance_cache: tuple[bool, float] = (False, 0.0)
         self._stats_cache: dict | None = None
         self._time_lock_cache: dict[int, tuple[bool, float]] = {}  # chat_id -> (locked, expires_ts)
+        # recent message ids per (chat_id, user_id) for gift-lock multi-delete
+        self._recent_user_msgs: dict[tuple[int, int], list[int]] = {}
+
         self._lock_announce_cooldown: dict[int, float] = {}  # chat_id -> last announce ts
         # Activity anti-spam: (chat_id, user_id) -> list[timestamps]
         self._xp_msg_times: dict[tuple[int, int], list[float]] = {}
@@ -1124,6 +1127,10 @@ class MegaBot:
                             return
                     except Exception:
                         log.exception('profile lock enforce error')
+                    try:
+                        self._track_user_message(chat_id, uid, msg.get('message_id'))
+                    except Exception:
+                        pass
                     blocked = await self._apply_security_filters(chat_id, uid, msg, text)
                     if blocked:
                         return
@@ -7115,6 +7122,8 @@ class MegaBot:
         ('antirepeat', '🔁 قفل پیام تکراری'),
         ('antimention', '📢 قفل منشن انبوه'),
         ('antiforward', '📄 قفل فوروارد'),
+        ('antigift', '🎁 قفل پاکت'),
+        ('antigiftforward', '🎁 قفل فوروارد پاکت'),
         ('antiphoto', '🖼️ قفل عکس'),
         ('antivideo', '🎬 قفل ویدیو'),
         ('antidoc', '📁 قفل فایل'),
@@ -7436,6 +7445,137 @@ class MegaBot:
             pass
         return True
 
+
+    @staticmethod
+    def _message_is_forwarded(msg: dict) -> bool:
+        if not isinstance(msg, dict):
+            return False
+        return bool(
+            msg.get('forward_from')
+            or msg.get('forward_from_chat')
+            or msg.get('forward_date')
+            or msg.get('forward_origin')
+            or msg.get('forward_sender_name')
+            or msg.get('is_forward')
+        )
+
+    @staticmethod
+    def _message_is_gift_packet(msg: dict) -> bool:
+        """Detect Bale gift packet (پاکت هدیه) from Bot API / raw payload heuristics.
+
+        Bale may expose gift packets under several field names depending on client/API
+        version. We check structured fields first, then nested content, then text cues.
+        """
+        if not isinstance(msg, dict):
+            return False
+        # Explicit structured fields seen in Bale/aiobale and Bot-API-like payloads
+        direct_keys = (
+            'gift', 'gift_packet', 'giftPacket', 'gift_packet_message',
+            'gold_gift_packet', 'goldGiftPacket', 'pakat', 'packet',
+            'gift_info', 'unique_gift', 'uniqueGift',
+        )
+        for k in direct_keys:
+            v = msg.get(k)
+            if v is not None and v is not False and v != '' and v != 0 and v != {}:
+                return True
+        # content / service_message nested
+        for nest_key in ('content', 'service_message', 'service', 'message_content'):
+            nest = msg.get(nest_key)
+            if isinstance(nest, dict):
+                for k in direct_keys:
+                    v = nest.get(k)
+                    if v is not None and v is not False and v != '' and v != {}:
+                        return True
+                ntype = str(nest.get('type') or nest.get('@type') or nest.get('content_type') or '').lower()
+                if any(x in ntype for x in ('gift', 'pakat', 'packet', 'goldgift')):
+                    return True
+        # content_type / type on root
+        for tk in ('content_type', 'type', 'message_type', '@type'):
+            t = str(msg.get(tk) or '').lower()
+            if any(x in t for x in ('gift', 'pakat', 'packet', 'goldgift', 'giftpacket')):
+                return True
+        # Inline keyboard / button labels typical of gift packets
+        for rm_key in ('reply_markup', 'inline_keyboard'):
+            rm = msg.get(rm_key)
+            if rm is None:
+                continue
+            blob = str(rm).lower()
+            if any(x in blob for x in ('پاکت', 'باز کردن پاکت', 'gift packet', 'open gift', 'دریافت هدیه')):
+                return True
+        # Text heuristics (service-style captions Bale sometimes attaches)
+        body = (msg.get('text') or msg.get('caption') or '') or ''
+        if body:
+            import re as _re
+            patterns = (
+                r'پاکت\s*هدیه',
+                r'پاکت\s*طلا',
+                r'باز\s*کردن\s*پاکت',
+                r'gift\s*packet',
+                r'gold\s*gift',
+                r'دریافت\s*پاکت',
+            )
+            for p in patterns:
+                if _re.search(p, body, _re.I):
+                    # Avoid false positives on pure discussion: require no long free-form text
+                    # unless structured markers also appear (emoji/money cues)
+                    if len(body) <= 180 or any(ch in body for ch in ('🎁', '🧧', '💰', '🪙')):
+                        return True
+        return False
+
+    def _track_user_message(self, chat_id: int, uid: int, message_id: int | None) -> None:
+        if not chat_id or not uid or not message_id:
+            return
+        key = (int(chat_id), int(uid))
+        lst = self._recent_user_msgs.setdefault(key, [])
+        mid = int(message_id)
+        if not lst or lst[-1] != mid:
+            lst.append(mid)
+        # keep last 8
+        if len(lst) > 8:
+            del lst[:-8]
+
+    async def _delete_user_recent_messages(
+        self, chat_id: int, uid: int, current_mid: int | None, extra: int = 3
+    ) -> int:
+        """Delete current message + up to `extra` previous messages of same user in this chat."""
+        deleted = 0
+        ids: list[int] = []
+        key = (int(chat_id), int(uid))
+        prev = list(self._recent_user_msgs.get(key) or [])
+        if current_mid:
+            ids.append(int(current_mid))
+        # previous messages (not including current)
+        for mid in reversed(prev):
+            mid = int(mid)
+            if current_mid and mid == int(current_mid):
+                continue
+            ids.append(mid)
+            if len(ids) >= 1 + int(extra):
+                break
+        # unique preserve order
+        seen = set()
+        ordered = []
+        for mid in ids:
+            if mid in seen:
+                continue
+            seen.add(mid)
+            ordered.append(mid)
+        for mid in ordered[: 1 + int(extra)]:
+            try:
+                await self.api.delete_message(chat_id, int(mid))
+                deleted += 1
+                try:
+                    await self.db.record_bot_delete(chat_id)
+                except Exception:
+                    pass
+            except Exception as exc:
+                log.info('gift multi-delete fail chat=%s mid=%s: %s', chat_id, mid, type(exc).__name__)
+        # prune deleted from cache
+        if key in self._recent_user_msgs:
+            remain = [m for m in self._recent_user_msgs[key] if m not in seen]
+            self._recent_user_msgs[key] = remain[-8:]
+        return deleted
+
     async def _apply_security_filters(self, chat_id: int, uid: int, msg: dict, text: str) -> bool:
         """Return True if message was blocked (caller should stop processing).
 
@@ -7448,7 +7588,22 @@ class MegaBot:
         reason = None
 
         # Media / content locks
-        if sec.get('antiphoto') and msg.get('photo'):
+        # Gift packet locks (Bale پاکت هدیه) — check before generic forward
+        is_gift = False
+        try:
+            is_gift = self._message_is_gift_packet(msg)
+        except Exception:
+            log.exception('gift packet detect')
+            is_gift = False
+        is_fwd = self._message_is_forwarded(msg)
+        if is_gift and sec.get('antigiftforward') and is_fwd:
+            reason = 'فوروارد پاکت هدیه'
+        elif is_gift and sec.get('antigift') and not is_fwd:
+            reason = 'پاکت هدیه'
+        elif is_gift and sec.get('antigift') and is_fwd and not sec.get('antigiftforward'):
+            # if only gift lock is on, still remove forwarded gifts
+            reason = 'پاکت هدیه'
+        elif sec.get('antiphoto') and msg.get('photo'):
             reason = 'عکس'
         elif sec.get('antivideo') and msg.get('video'):
             reason = 'ویدئو'
@@ -7569,8 +7724,15 @@ class MegaBot:
             return False
 
         # 1) Always delete violating message first
+        # For gift packet locks: also wipe up to 3 recent messages of the same user
         deleted = False
-        if mid:
+        if reason in ('پاکت هدیه', 'فوروارد پاکت هدیه'):
+            try:
+                n = await self._delete_user_recent_messages(chat_id, uid, int(mid) if mid else None, extra=3)
+                deleted = n > 0
+            except Exception as exc:
+                log.info('gift wipe failed chat=%s: %s', chat_id, type(exc).__name__)
+        elif mid:
             try:
                 await self.api.delete_message(chat_id, int(mid))
                 deleted = True

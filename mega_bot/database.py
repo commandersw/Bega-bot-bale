@@ -1050,6 +1050,7 @@ class Database:
         'antivoice': False, 'antiaudio': False, 'antigif': False, 'antisticker': False,
         'antidoc': False, 'anticontact': False,
         'antiforward': False, 'antimention': False, 'antipoll': False, 'antilong': False,
+        'antigift': False, 'antigiftforward': False,
         'joinrestrict': False,
         'interaction': False,
         # Profile name/bio locks
