@@ -4695,28 +4695,23 @@ class MegaBot:
 
     def stats_text(self, s: dict) -> str:
         users = s.get('users', 0)
-        users_pv = s.get('users_pv_start', s.get('users_pv', 0))
-        new_today = s.get('new_today', 0)
         new_month = s.get('new_month', 0)
-        active_month = s.get('active_month_pv', s.get('active_month', 0))
         groups = s.get('groups_registered', s.get('groups', 0))
         banned_u = s.get('banned_users', 0)
         banned_g = s.get('banned_groups', 0)
         donations = s.get('donations', 0)
+        sep = '────────────────'
         return (
-            '*📊 مرکز اطلاعات مگا*'
-            + chr(10) + '━━━━━━━━━━━━━━━━━━'
-            + chr(10) + f'*👤 کاربران (کل پیوی + گروه):* {users}'
-            + chr(10) + f'*💬 کاربران کل (پیوی /start):* {users_pv}'
-            + chr(10) + f'*🆕 استارت پیوی امروز:* {new_today}'
-            + chr(10) + f'*📅 کاربران جدید این ماه (پیوی):* {new_month}'
-            + chr(10) + f'*⚡ فعال این ماه (فقط پیوی):* {active_month}'
-            + chr(10) + f'*👥 گروه‌های ثبت‌شده (واقعی):* {groups}'
-            + chr(10) + f'*⛔ محدودیت فعال کاربران:* {banned_u}'
-            + chr(10) + f'*🚫 گروه‌های محدود:* {banned_g}'
-            + chr(10) + f'*💚 مجموع حمایت مالی:* {donations:,} تومان'
-            + chr(10) + '━━━━━━━━━━━━━━━━━━'
-            + chr(10) + f'*ℹ️ نسخه {BOT_VERSION}*'
+            '📡 *مرکز اطلاعات مگا*'
+            + chr(10) + sep
+            + chr(10) + f'👥 *کاربران کل:* `{users:,}`'
+            + chr(10) + f'🗓️ *جدید این ماه (پیوی):* `{new_month:,}`'
+            + chr(10) + f'🏠 *گروه‌های ثبت‌شده:* `{groups:,}`'
+            + chr(10) + f'🔒 *کاربران محدود:* `{banned_u:,}`'
+            + chr(10) + f'🚫 *گروه‌های محدود:* `{banned_g:,}`'
+            + chr(10) + f'💜 *مجموع حمایت:* `{donations:,}` تومان'
+            + chr(10) + sep
+            + chr(10) + f'🏷️ نسخه *{BOT_VERSION}*'
         )
 
 
