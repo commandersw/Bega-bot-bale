@@ -784,29 +784,39 @@ class MegaBot:
             return ('id', None, None, uname)
         return None  # invalid format after keyword
 
-    def _user_label(self, u: dict | None, uid: int | None = None) -> str:
+    def _md_safe_label(self, s: str) -> str:
+        """Strip chars that break [label](url) markdown links."""
+        s = (s or '').replace('[', '').replace(']', '').replace('(', '').replace(')', '')
+        s = ' '.join(s.split())
+        return s[:60] if s else 'ناشناس'
+
+    def _user_md_link(self, u: dict | None, uid: int | None = None) -> str:
+        """Format: [DisplayName](uid:1234)"""
         u = u or {}
         name = (u.get('first_name') or u.get('name') or '').strip()
         un = (u.get('username') or '').strip()
-        if name and un:
-            return f'{name} (@{un})'
         if name:
-            return name
-        if un:
-            return f'@{un}'
-        if uid:
-            return str(uid)
-        if u.get('id'):
-            return str(u.get('id'))
-        return 'ناشناس'
+            label = name
+        elif un:
+            label = un
+        elif uid:
+            label = str(uid)
+        elif u.get('id'):
+            label = str(u.get('id'))
+        else:
+            label = 'ناشناس'
+        label = self._md_safe_label(label)
+        id_val = int(uid or u.get('id') or 0)
+        return f'[{label}](uid:{id_val})'
 
-    def _group_link_label(self, chat: dict) -> tuple[str, str]:
+    def _group_md_label(self, chat: dict) -> str:
+        """Format: [Title](https://ble.ir/username) or plain title if no public link."""
         title = (chat.get('title') or chat.get('username') or str(chat.get('id') or '')).strip() or 'گروه'
-        un = (chat.get('username') or '').strip()
+        title = self._md_safe_label(title)
+        un = (chat.get('username') or '').strip().lstrip('@')
         if un:
-            link = f'https://ble.ir/{un.lstrip("@")}'
-            return title, link
-        return title, ''
+            return f'[{title}](https://ble.ir/{un})'
+        return title
 
     async def _resolve_group_member(self, chat_id: int, user_id: int | None, username: str | None) -> tuple[dict | None, str | None]:
         """Return (user_dict, error_message)."""
@@ -913,10 +923,14 @@ class MegaBot:
         self, admin_id: int, header: str, src_chat_id: int, src_msg: dict
     ) -> None:
         try:
-            await self.safe_send(int(admin_id), header, parse_mode=None, permanent=True, skip_ad=True)
+            await self.safe_send(int(admin_id), header, parse_mode='Markdown', permanent=True, skip_ad=True)
         except Exception:
             log.info('report header fail admin=%s', admin_id)
-            return
+            # fallback plain if markdown rejected
+            try:
+                await self.safe_send(int(admin_id), header, parse_mode=None, permanent=True, skip_ad=True)
+            except Exception:
+                return
         kind = self._report_media_kind(src_msg)
         if kind == 'text':
             body = (src_msg.get('text') or src_msg.get('caption') or '').strip()
@@ -1013,15 +1027,11 @@ class MegaBot:
             return True
         self._report_dedupe[dkey] = now
 
-        a_label = self._user_label(reporter if isinstance(reporter, dict) else {}, uid)
-        b_label = self._user_label(target_u if isinstance(target_u, dict) else {}, target_id)
-        gtitle, glink = self._group_link_label(chat if isinstance(chat, dict) else {})
-        if glink:
-            gpart = f'گروه "{gtitle}" ({glink})'
-        else:
-            gpart = f'گروه "{gtitle}"'
+        a_link = self._user_md_link(reporter if isinstance(reporter, dict) else {}, uid)
+        b_link = self._user_md_link(target_u if isinstance(target_u, dict) else {}, target_id)
+        g_link = self._group_md_label(chat if isinstance(chat, dict) else {})
         header = (
-            f'کاربر "{a_label}" (uid:{uid}) کاربر "{b_label}" (uid:{target_id}) را در {gpart} گزارش کرده است.'
+            f'کاربر {a_link} کاربر {b_link} را در گروه {g_link} گزارش کرده است.'
         )
         if src_msg:
             header += '\n\nپیام کاربر گزارش‌شده در ادامه ارسال می‌شود.'
