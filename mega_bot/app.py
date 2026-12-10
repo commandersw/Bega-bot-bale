@@ -7967,7 +7967,6 @@ class MegaBot:
         ('antirepeat', '🔁 قفل پیام تکراری'),
         ('antimention', '📢 قفل منشن انبوه'),
         ('antiforward', '📄 قفل فوروارد'),
-        ('antigift', '🎁 قفل پاکت'),
         ('antiphoto', '🖼️ قفل عکس'),
         ('antivideo', '🎬 قفل ویدیو'),
         ('antidoc', '📁 قفل فایل'),
