@@ -1538,6 +1538,11 @@ class MegaBot:
 
         # Group moderation + warn commands (reply or @user / numeric id)
         if self._is_group_chat(chat) and text:
+            try:
+                if await self._handle_anti_betrayal_text(chat_id, uid, text, msg, replied):
+                    return
+            except Exception:
+                log.exception('anti-betrayal handler')
             handled_mod = await self._handle_group_mod_text(chat_id, uid, text, msg, replied)
             if handled_mod:
                 return
@@ -4268,6 +4273,27 @@ class MegaBot:
          'تگ فعالان ۲۴س یا سراسری با `@یوزرنیم`\n'
          'فقط اعضای دیده‌شده توسط ربات؛ در چند پیام تقسیم می‌شود\n'
          'دسترسی: ادمین گروه'),
+        ('🛡️ سیستم ضد خیانت ادمین',
+         'به‌صورت پیش‌فرض خاموش است و فقط سازنده گروه می‌تواند آن را روشن کند.\n'
+         'فقط یکی از دو حالت فعال می‌شود.\n\n'
+         '*حالت آستانه*\n'
+         '• `خیانت ادمین روشن`\n'
+         '• `تعیین آستانه خیانت 2` — حداکثر حذف مجاز در بازه\n'
+         '• `تعیین زمان خیانت 3` — بازه به ساعت\n'
+         '• با رسیدن به آستانه، حذف بعدی لغو و مدیر محدود می‌شود\n'
+         '• گزارش امنیتی به مدیران گروه ارسال می‌شود\n'
+         '• سازنده گروه از محدودیت معاف است\n\n'
+         '*حالت اعتمادسازی*\n'
+         '• `خیانت ادمین اعتمادسازی روشن`\n'
+         '• `تعداد اعتماد خیانت 3` — تعداد تأیید لازم\n'
+         '• ریپلای + `حذف کاربر` / `کیک` / `بن` → درخواست گروهی\n'
+         '• مدیران دیگر با ریپلای روی پیام ربات و نوشتن `تایید`\n'
+         '• درخواست‌دهنده نمی‌تواند خودش را تأیید کند\n'
+         '• درخواست بعد از ۵ دقیقه منقضی می‌شود\n\n'
+         'خاموش کردن:\n'
+         '• `خیانت ادمین خاموش`\n'
+         '• `خیانت ادمین اعتمادسازی خاموش`\n'
+         'پیش‌فرض: آستانه ۲، بازه ۳ ساعت، اعتماد ۳'),
         ('⚠️ اخطار، بن، کیک، پاک',
          'با ریپلای یا منشن:\n'
          '• `اخطار` / `حذف اخطار`\n'
@@ -7360,6 +7386,8 @@ class MegaBot:
             'آن بن': 'unban',
             'ان بن': 'unban',
             'کیک': 'kick',
+            'حذف کاربر': 'kick',
+            'اخراج': 'kick',
         }
         if low in exact_map:
             return exact_map[low], 0, ''
@@ -7368,9 +7396,318 @@ class MegaBot:
                 return action, 0, low[len(phrase):].strip()
         return None
 
+
+    async def _is_group_creator(self, chat_id: int, uid: int) -> bool:
+        """True only for Bale/Telegram group creator (not ordinary admins)."""
+        if not uid:
+            return False
+        try:
+            st = await self.api.get_chat_member_status(chat_id, int(uid))
+            return (st or '').lower() == 'creator'
+        except Exception:
+            return False
+
+    async def _handle_anti_betrayal_text(
+        self, chat_id: int, uid: int, text: str, msg: dict, replied: dict,
+    ) -> bool:
+        """Config commands + trust approvals for admin anti-betrayal. Returns True if handled."""
+        raw = (text or '').strip()
+        if not raw:
+            return False
+        low = raw.replace('‌', ' ').replace('ي', 'ی').replace('ك', 'ک')
+        low = re.sub(r'\s+', ' ', low).strip()
+
+        # Expire old requests opportunistically
+        try:
+            expired = await self.db.ab_expire_old_requests()
+            for ex in expired:
+                try:
+                    await self.safe_send(
+                        int(ex['chat_id']),
+                        f"⌛ درخواست حذف #{ex['id']} منقضی شد (۵ دقیقه).",
+                        parse_mode=None,
+                    )
+                except Exception:
+                    pass
+        except Exception:
+            log.debug('ab expire', exc_info=True)
+
+        # Approval: reply to bot announcement with تایید
+        if replied and low in ('تایید', 'تأیید', 'تاييد'):
+            bot_msg = replied
+            from_u = bot_msg.get('from') or {}
+            is_bot_msg = bool(from_u.get('is_bot')) or (
+                self.bot_id and int(from_u.get('id') or 0) == int(self.bot_id)
+            )
+            if is_bot_msg and bot_msg.get('message_id'):
+                req = await self.db.ab_get_request_by_announce(chat_id, int(bot_msg['message_id']))
+                if req:
+                    return await self._ab_process_approval(chat_id, uid, msg, req)
+
+        # Config commands — creator only
+        cfg_cmds = (
+            'خیانت ادمین روشن',
+            'خیانت ادمین خاموش',
+            'خیانت ادمین اعتمادسازی روشن',
+            'خیانت ادمین اعتمادسازی خاموش',
+        )
+        is_cfg = low in cfg_cmds or low.startswith('تعیین آستانه خیانت') or low.startswith('تعیین زمان خیانت') or low.startswith('تعداد اعتماد خیانت')
+        if not is_cfg:
+            return False
+
+        if not await self._is_group_creator(chat_id, uid):
+            await self.send_error(
+                chat_id,
+                '⛔ فقط سازنده گروه می‌تواند تنظیمات ضد خیانت ادمین را تغییر دهد.',
+                reply_to=msg.get('message_id'),
+            )
+            return True
+
+        if low == 'خیانت ادمین روشن':
+            s = await self.db.ab_set_settings(chat_id, mode='threshold')
+            await self.safe_send(
+                chat_id,
+                '🛡️ حالت آستانه ضد خیانت ادمین روشن شد.\n'
+                f'آستانه: {s["threshold"]} | بازه: {s["window_hours"]} ساعت\n'
+                'حالت اعتمادسازی خاموش است.',
+                reply_to=msg.get('message_id'),
+                parse_mode=None,
+            )
+            return True
+        if low == 'خیانت ادمین خاموش':
+            s = await self.db.ab_set_settings(chat_id, mode='off')
+            await self.safe_send(
+                chat_id,
+                '🛡️ حالت آستانه ضد خیانت ادمین خاموش شد.',
+                reply_to=msg.get('message_id'),
+                parse_mode=None,
+            )
+            return True
+        if low == 'خیانت ادمین اعتمادسازی روشن':
+            s = await self.db.ab_set_settings(chat_id, mode='trust')
+            await self.safe_send(
+                chat_id,
+                '🛡️ حالت اعتمادسازی ضد خیانت روشن شد.\n'
+                f'تعداد تأیید لازم: {s["trust_required"]}\n'
+                'حالت آستانه خاموش است.\n'
+                'برای حذف: ریپلای + «حذف کاربر» یا «کیک» / «بن»',
+                reply_to=msg.get('message_id'),
+                parse_mode=None,
+            )
+            return True
+        if low == 'خیانت ادمین اعتمادسازی خاموش':
+            cur = await self.db.ab_get_settings(chat_id)
+            if cur.get('mode') == 'trust':
+                await self.db.ab_set_settings(chat_id, mode='off')
+            await self.safe_send(
+                chat_id,
+                '🛡️ حالت اعتمادسازی ضد خیانت خاموش شد.',
+                reply_to=msg.get('message_id'),
+                parse_mode=None,
+            )
+            return True
+        if low.startswith('تعیین آستانه خیانت'):
+            rest = low[len('تعیین آستانه خیانت'):].strip()
+            if not rest.isdigit():
+                await self.send_error(chat_id, 'عدد معتبر بفرست. مثال: تعیین آستانه خیانت 2', reply_to=msg.get('message_id'))
+                return True
+            s = await self.db.ab_set_settings(chat_id, threshold=int(rest))
+            await self.safe_send(
+                chat_id,
+                f'✅ آستانه خیانت روی {s["threshold"]} تنظیم شد.',
+                reply_to=msg.get('message_id'),
+                parse_mode=None,
+            )
+            return True
+        if low.startswith('تعیین زمان خیانت'):
+            rest = low[len('تعیین زمان خیانت'):].strip()
+            if not rest.isdigit():
+                await self.send_error(chat_id, 'ساعت را عددی بفرست. مثال: تعیین زمان خیانت 3', reply_to=msg.get('message_id'))
+                return True
+            s = await self.db.ab_set_settings(chat_id, window_hours=int(rest))
+            await self.safe_send(
+                chat_id,
+                f'✅ بازه زمانی خیانت روی {s["window_hours"]} ساعت تنظیم شد.',
+                reply_to=msg.get('message_id'),
+                parse_mode=None,
+            )
+            return True
+        if low.startswith('تعداد اعتماد خیانت'):
+            rest = low[len('تعداد اعتماد خیانت'):].strip()
+            if not rest.isdigit():
+                await self.send_error(chat_id, 'عدد معتبر بفرست. مثال: تعداد اعتماد خیانت 3', reply_to=msg.get('message_id'))
+                return True
+            s = await self.db.ab_set_settings(chat_id, trust_required=int(rest))
+            await self.safe_send(
+                chat_id,
+                f'✅ تعداد تأیید اعتماد روی {s["trust_required"]} تنظیم شد.',
+                reply_to=msg.get('message_id'),
+                parse_mode=None,
+            )
+            return True
+        return False
+
+    async def _ab_process_approval(self, chat_id: int, uid: int, msg: dict, req: dict) -> bool:
+        if not await self._is_chat_admin(chat_id, uid):
+            await self.send_error(chat_id, '⛔ فقط مدیران گروه می‌توانند تأیید کنند.', reply_to=msg.get('message_id'))
+            return True
+        u = msg.get('from') or {}
+        name = (u.get('first_name') or u.get('username') or str(uid))[:40]
+        ok, err = await self.db.ab_add_approval(int(req['id']), int(uid), name)
+        if not ok:
+            await self.send_error(chat_id, err or 'تأیید ثبت نشد.', reply_to=msg.get('message_id'))
+            return True
+        cnt = await self.db.ab_count_approvals(int(req['id']))
+        need = int(req.get('required') or 3)
+        ann = req.get('announce_message_id')
+        body = (
+            f"🛡️ درخواست حذف کاربر #{req['id']}\n\n"
+            f"درخواست‌دهنده: {req.get('requester_name') or req.get('requester_id')}\n"
+            f"کاربر موردنظر: {req.get('target_name') or req.get('target_id')}\n"
+            f"تعداد تأییدهای موردنیاز: {need}\n"
+            f"تأییدهای دریافت‌شده: {cnt}/{need}\n\n"
+            f"برای تأیید، روی همین پیام ریپلای کنید و بنویسید: تایید"
+        )
+        if cnt >= need:
+            # Execute once
+            marked = await self.db.ab_mark_request(int(req['id']), 'executed')
+            target_id = int(req['target_id'])
+            action = (req.get('action') or 'kick')
+            try:
+                st = await self.api.get_chat_member_status(chat_id, target_id)
+                if (st or '').lower() in ('left', 'kicked'):
+                    await self.safe_send(chat_id, 'کاربر دیگر عضو گروه نیست؛ حذف انجام نشد.', parse_mode=None)
+                    body = f"✅ درخواست #{req['id']} تأیید شد ولی کاربر عضو گروه نبود."
+                else:
+                    if action == 'ban':
+                        await self.api.ban_chat_member(chat_id, target_id)
+                    else:
+                        await self.api.ban_chat_member(chat_id, target_id, int(time.time()) + 45)
+                        await self.api.unban_chat_member(chat_id, target_id)
+                    try:
+                        await self.db.ab_add_removal(
+                            chat_id, int(req['requester_id']), target_id,
+                            str(req.get('target_name') or target_id), action,
+                        )
+                    except Exception:
+                        pass
+                    body = f"✅ درخواست #{req['id']} تأیید شد و عملیات حذف انجام شد."
+            except Exception as exc:
+                log.exception('ab execute removal')
+                body = f"❌ درخواست تأیید شد اما حذف ناموفق بود: {type(exc).__name__}"
+                await self.db.ab_mark_request(int(req['id']), 'failed')
+        if ann:
+            try:
+                await self.safe_edit(chat_id, int(ann), body, None)
+            except Exception:
+                await self.safe_send(chat_id, f"تأییدها: {cnt}/{need}", parse_mode=None)
+        else:
+            await self.safe_send(chat_id, f"تأییدها: {cnt}/{need}", parse_mode=None)
+        return True
+
+    async def _ab_gate_removal(
+        self, chat_id: int, uid: int, target_uid: int, target_name: str, action: str, msg: dict,
+    ) -> str | None:
+        """Return None to allow removal, or a reason string if blocked/queued."""
+        try:
+            settings = await self.db.ab_get_settings(chat_id)
+        except Exception:
+            log.exception('ab_get_settings')
+            return None
+        mode = settings.get('mode') or 'off'
+        if mode == 'off':
+            return None
+        # Creator exempt
+        if await self._is_group_creator(chat_id, uid):
+            return None
+
+        if mode == 'threshold':
+            if await self.db.ab_is_blocked(chat_id, uid):
+                await self.send_error(
+                    chat_id,
+                    '⛔ به‌خاطر رسیدن به آستانه حذف، فعلاً نمی‌توانید کاربر را با ربات حذف کنید.',
+                    reply_to=msg.get('message_id'),
+                )
+                return 'blocked'
+            thr = int(settings.get('threshold') or 2)
+            win = int(settings.get('window_hours') or 3)
+            cnt = await self.db.ab_count_removals(chat_id, uid, win)
+            if cnt >= thr:
+                await self.db.ab_set_block(chat_id, uid, win, f'threshold {thr} in {win}h')
+                await self.safe_send(
+                    chat_id,
+                    f'🛡️ حد مجاز حذف ({thr} در {win} ساعت) برای این مدیر پر شده است.\n'
+                    f'حذف جدید لغو شد.',
+                    reply_to=msg.get('message_id'),
+                    parse_mode=None,
+                )
+                # security report to creator + admins
+                try:
+                    await self._ab_send_security_report(chat_id, uid, msg, settings, cnt)
+                except Exception:
+                    log.exception('ab security report')
+                return 'threshold'
+            return None  # allowed; record after success
+
+        if mode == 'trust':
+            need = int(settings.get('trust_required') or 3)
+            u = msg.get('from') or {}
+            rname = (u.get('first_name') or u.get('username') or str(uid))[:40]
+            rid = await self.db.ab_create_request(
+                chat_id, uid, rname, target_uid, target_name, action, need, 5,
+            )
+            body = (
+                f"🛡️ درخواست حذف کاربر ثبت شد.\n\n"
+                f"شناسه درخواست: #{rid}\n"
+                f"درخواست‌دهنده: {rname}\n"
+                f"کاربر موردنظر: {target_name} (uid:{target_uid})\n"
+                f"تعداد تأییدهای موردنیاز: {need}\n"
+                f"تأییدهای دریافت‌شده: 0/{need}\n\n"
+                f"برای تأیید، روی همین پیام ریپلای کنید و بنویسید: تایید"
+            )
+            sent = await self.safe_send(chat_id, body, parse_mode=None)
+            mid = None
+            if isinstance(sent, dict):
+                mid = sent.get('message_id') or (sent.get('result') or {}).get('message_id')
+            if mid:
+                await self.db.ab_set_announce_mid(rid, int(mid))
+            return 'trust_pending'
+        return None
+
+    async def _ab_send_security_report(self, chat_id: int, admin_id: int, msg: dict, settings: dict, cnt: int) -> None:
+        win = int(settings.get('window_hours') or 3)
+        thr = int(settings.get('threshold') or 2)
+        rows = await self.db.ab_list_removals(chat_id, admin_id, win)
+        admin_u = msg.get('from') or {}
+        aname = (admin_u.get('first_name') or admin_u.get('username') or str(admin_id))
+        lines = [
+            '🚨 گزارش امنیتی ضد خیانت ادمین',
+            f'گروه: {chat_id}',
+            f'مدیر: {aname} (uid:{admin_id})',
+            f'تعداد حذف در بازه: {cnt}',
+            f'آستانه: {thr} | بازه: {win} ساعت',
+            'حذف‌های ثبت‌شده:',
+        ]
+        for r in rows:
+            ts = r.get('created_at')
+            lines.append(f"• {r.get('target_name')} (uid:{r.get('target_id')}) — {ts}")
+        text = '\n'.join(lines)
+        admin_ids = []
+        try:
+            admin_ids = await self._list_group_admin_ids(chat_id)
+        except Exception:
+            admin_ids = []
+        # Prefer creator first via getChatAdministrators
+        for aid in admin_ids:
+            try:
+                await self.safe_send(int(aid), text, parse_mode=None, permanent=True, skip_ad=True)
+            except Exception:
+                pass
+
     async def _handle_group_mod_text(
         self, chat_id: int, uid: int, text: str, msg: dict, replied: dict,
     ) -> bool:
+
         """Handle group mod/warn commands. Returns True if handled."""
         parsed = self._parse_mod_command(text)
         if not parsed:
@@ -7573,7 +7910,14 @@ class MegaBot:
                 )
                 await self.db.log(uid, 'group_unmute', 'user', target_uid, {'chat_id': chat_id})
             elif action == 'ban':
+                gate = await self._ab_gate_removal(chat_id, uid, target_uid, target_name, 'ban', msg)
+                if gate:
+                    return True
                 await self.api.ban_chat_member(chat_id, target_uid)
+                try:
+                    await self.db.ab_add_removal(chat_id, uid, target_uid, target_name, 'ban')
+                except Exception:
+                    pass
                 await self.msg.send_event(
                     chat_id, 'user_banned',
                     f'⛔ کاربر {target_name} از گروه بن شد.',
@@ -7589,8 +7933,15 @@ class MegaBot:
                 )
                 await self.db.log(uid, 'group_unban', 'user', target_uid, {'chat_id': chat_id})
             elif action == 'kick':
+                gate = await self._ab_gate_removal(chat_id, uid, target_uid, target_name, 'kick', msg)
+                if gate:
+                    return True
                 await self.api.ban_chat_member(chat_id, target_uid, int(time.time()) + 45)
                 await self.api.unban_chat_member(chat_id, target_uid)
+                try:
+                    await self.db.ab_add_removal(chat_id, uid, target_uid, target_name, 'kick')
+                except Exception:
+                    pass
                 await self.msg.send_event(
                     chat_id, 'user_kicked',
                     f'👢 کاربر {target_name} از گروه اخراج شد.',

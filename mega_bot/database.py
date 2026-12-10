@@ -346,6 +346,61 @@ CREATE INDEX IF NOT EXISTS group_auto_messages_chat_idx
   ON group_auto_messages (chat_id, enabled);
 
 
+
+CREATE TABLE IF NOT EXISTS anti_betrayal_settings (
+  chat_id BIGINT PRIMARY KEY,
+  mode TEXT NOT NULL DEFAULT 'off',
+  threshold INTEGER NOT NULL DEFAULT 2,
+  window_hours INTEGER NOT NULL DEFAULT 3,
+  trust_required INTEGER NOT NULL DEFAULT 3,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE TABLE IF NOT EXISTS anti_betrayal_removals (
+  id BIGSERIAL PRIMARY KEY,
+  chat_id BIGINT NOT NULL,
+  admin_id BIGINT NOT NULL,
+  target_id BIGINT NOT NULL,
+  target_name TEXT NOT NULL DEFAULT '',
+  action TEXT NOT NULL DEFAULT 'kick',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS anti_betrayal_removals_admin_idx
+  ON anti_betrayal_removals (chat_id, admin_id, created_at DESC);
+CREATE TABLE IF NOT EXISTS anti_betrayal_blocks (
+  chat_id BIGINT NOT NULL,
+  admin_id BIGINT NOT NULL,
+  blocked_until TIMESTAMPTZ,
+  reason TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (chat_id, admin_id)
+);
+CREATE TABLE IF NOT EXISTS anti_betrayal_requests (
+  id BIGSERIAL PRIMARY KEY,
+  chat_id BIGINT NOT NULL,
+  requester_id BIGINT NOT NULL,
+  requester_name TEXT NOT NULL DEFAULT '',
+  target_id BIGINT NOT NULL,
+  target_name TEXT NOT NULL DEFAULT '',
+  action TEXT NOT NULL DEFAULT 'kick',
+  required INTEGER NOT NULL DEFAULT 3,
+  announce_message_id BIGINT,
+  status TEXT NOT NULL DEFAULT 'pending',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  expires_at TIMESTAMPTZ NOT NULL,
+  executed_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS anti_betrayal_requests_chat_idx
+  ON anti_betrayal_requests (chat_id, status, expires_at);
+CREATE UNIQUE INDEX IF NOT EXISTS anti_betrayal_requests_announce_uidx
+  ON anti_betrayal_requests (chat_id, announce_message_id)
+  WHERE announce_message_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS anti_betrayal_approvals (
+  request_id BIGINT NOT NULL REFERENCES anti_betrayal_requests(id) ON DELETE CASCADE,
+  admin_id BIGINT NOT NULL,
+  admin_name TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (request_id, admin_id)
+);
 CREATE TABLE IF NOT EXISTS force_joins (
   id BIGSERIAL PRIMARY KEY,
   scope TEXT NOT NULL CHECK (scope IN ('global','group')),
@@ -2785,3 +2840,249 @@ class Database:
             row = await c.fetchrow('SELECT * FROM force_joins WHERE id=$1', int(join_id))
         return dict(row) if row else None
 
+
+
+    # ── Anti-betrayal (admin removal security) ─────────────────────────────
+
+    async def ab_get_settings(self, chat_id: int) -> dict:
+        async with self._pool().acquire() as c:
+            row = await c.fetchrow(
+                "SELECT mode, threshold, window_hours, trust_required FROM anti_betrayal_settings WHERE chat_id=$1",
+                int(chat_id),
+            )
+        if not row:
+            return {
+                'mode': 'off',
+                'threshold': 2,
+                'window_hours': 3,
+                'trust_required': 3,
+            }
+        return {
+            'mode': (row['mode'] or 'off'),
+            'threshold': int(row['threshold'] or 2),
+            'window_hours': int(row['window_hours'] or 3),
+            'trust_required': int(row['trust_required'] or 3),
+        }
+
+    async def ab_set_settings(self, chat_id: int, **fields) -> dict:
+        cur = await self.ab_get_settings(chat_id)
+        mode = fields.get('mode', cur['mode'])
+        threshold = int(fields.get('threshold', cur['threshold']))
+        window_hours = int(fields.get('window_hours', cur['window_hours']))
+        trust_required = int(fields.get('trust_required', cur['trust_required']))
+        threshold = max(1, min(50, threshold))
+        window_hours = max(1, min(168, window_hours))
+        trust_required = max(1, min(20, trust_required))
+        if mode not in ('off', 'threshold', 'trust'):
+            mode = 'off'
+        async with self._pool().acquire() as c:
+            await c.execute(
+                """
+                INSERT INTO anti_betrayal_settings (chat_id, mode, threshold, window_hours, trust_required, updated_at)
+                VALUES ($1,$2,$3,$4,$5,NOW())
+                ON CONFLICT (chat_id) DO UPDATE SET
+                  mode=EXCLUDED.mode,
+                  threshold=EXCLUDED.threshold,
+                  window_hours=EXCLUDED.window_hours,
+                  trust_required=EXCLUDED.trust_required,
+                  updated_at=NOW()
+                """,
+                int(chat_id), mode, threshold, window_hours, trust_required,
+            )
+        return await self.ab_get_settings(chat_id)
+
+    async def ab_count_removals(self, chat_id: int, admin_id: int, window_hours: int) -> int:
+        async with self._pool().acquire() as c:
+            n = await c.fetchval(
+                """
+                SELECT COUNT(*) FROM anti_betrayal_removals
+                WHERE chat_id=$1 AND admin_id=$2
+                  AND created_at > NOW() - ($3::text || ' hours')::interval
+                """,
+                int(chat_id), int(admin_id), str(int(window_hours)),
+            )
+        return int(n or 0)
+
+    async def ab_list_removals(self, chat_id: int, admin_id: int, window_hours: int) -> list:
+        async with self._pool().acquire() as c:
+            rows = await c.fetch(
+                """
+                SELECT target_id, target_name, action, created_at FROM anti_betrayal_removals
+                WHERE chat_id=$1 AND admin_id=$2
+                  AND created_at > NOW() - ($3::text || ' hours')::interval
+                ORDER BY created_at ASC
+                """,
+                int(chat_id), int(admin_id), str(int(window_hours)),
+            )
+        return [dict(r) for r in rows]
+
+    async def ab_add_removal(self, chat_id: int, admin_id: int, target_id: int, target_name: str, action: str) -> None:
+        async with self._pool().acquire() as c:
+            await c.execute(
+                """
+                INSERT INTO anti_betrayal_removals (chat_id, admin_id, target_id, target_name, action)
+                VALUES ($1,$2,$3,$4,$5)
+                """,
+                int(chat_id), int(admin_id), int(target_id), (target_name or '')[:80], action or 'kick',
+            )
+
+    async def ab_is_blocked(self, chat_id: int, admin_id: int) -> bool:
+        async with self._pool().acquire() as c:
+            row = await c.fetchrow(
+                """
+                SELECT blocked_until FROM anti_betrayal_blocks
+                WHERE chat_id=$1 AND admin_id=$2
+                """,
+                int(chat_id), int(admin_id),
+            )
+        if not row:
+            return False
+        until = row['blocked_until']
+        if until is None:
+            return True
+        from datetime import datetime, timezone
+        now = datetime.now(timezone.utc)
+        if until.tzinfo is None:
+            from datetime import timezone as tz
+            until = until.replace(tzinfo=tz.utc)
+        return until > now
+
+    async def ab_set_block(self, chat_id: int, admin_id: int, hours: int, reason: str) -> None:
+        async with self._pool().acquire() as c:
+            await c.execute(
+                """
+                INSERT INTO anti_betrayal_blocks (chat_id, admin_id, blocked_until, reason, created_at)
+                VALUES ($1,$2, NOW() + ($3::text || ' hours')::interval, $4, NOW())
+                ON CONFLICT (chat_id, admin_id) DO UPDATE SET
+                  blocked_until=EXCLUDED.blocked_until,
+                  reason=EXCLUDED.reason,
+                  created_at=NOW()
+                """,
+                int(chat_id), int(admin_id), str(int(hours)), (reason or '')[:200],
+            )
+
+    async def ab_create_request(
+        self, chat_id: int, requester_id: int, requester_name: str,
+        target_id: int, target_name: str, action: str, required: int,
+        expires_minutes: int = 5,
+    ) -> int:
+        async with self._pool().acquire() as c:
+            rid = await c.fetchval(
+                """
+                INSERT INTO anti_betrayal_requests
+                  (chat_id, requester_id, requester_name, target_id, target_name, action, required, status, expires_at)
+                VALUES ($1,$2,$3,$4,$5,$6,$7,'pending', NOW() + ($8::text || ' minutes')::interval)
+                RETURNING id
+                """,
+                int(chat_id), int(requester_id), (requester_name or '')[:80],
+                int(target_id), (target_name or '')[:80], action or 'kick',
+                int(required), str(int(expires_minutes)),
+            )
+        return int(rid)
+
+    async def ab_set_announce_mid(self, request_id: int, message_id: int) -> None:
+        async with self._pool().acquire() as c:
+            await c.execute(
+                "UPDATE anti_betrayal_requests SET announce_message_id=$1 WHERE id=$2",
+                int(message_id), int(request_id),
+            )
+
+    async def ab_get_request_by_announce(self, chat_id: int, message_id: int) -> dict | None:
+        async with self._pool().acquire() as c:
+            row = await c.fetchrow(
+                """
+                SELECT * FROM anti_betrayal_requests
+                WHERE chat_id=$1 AND announce_message_id=$2
+                """,
+                int(chat_id), int(message_id),
+            )
+        return dict(row) if row else None
+
+    async def ab_get_request(self, request_id: int) -> dict | None:
+        async with self._pool().acquire() as c:
+            row = await c.fetchrow("SELECT * FROM anti_betrayal_requests WHERE id=$1", int(request_id))
+        return dict(row) if row else None
+
+    async def ab_count_approvals(self, request_id: int) -> int:
+        async with self._pool().acquire() as c:
+            n = await c.fetchval(
+                "SELECT COUNT(*) FROM anti_betrayal_approvals WHERE request_id=$1",
+                int(request_id),
+            )
+        return int(n or 0)
+
+    async def ab_add_approval(self, request_id: int, admin_id: int, admin_name: str) -> tuple[bool, str]:
+        """Returns (ok, error_message). ok=False if duplicate or failed."""
+        async with self._pool().acquire() as c:
+            async with c.transaction():
+                req = await c.fetchrow(
+                    "SELECT * FROM anti_betrayal_requests WHERE id=$1 FOR UPDATE",
+                    int(request_id),
+                )
+                if not req:
+                    return False, 'درخواست یافت نشد.'
+                if req['status'] != 'pending':
+                    return False, 'این درخواست دیگر فعال نیست.'
+                from datetime import datetime, timezone
+                exp = req['expires_at']
+                now = datetime.now(timezone.utc)
+                if exp and exp.tzinfo is None:
+                    exp = exp.replace(tzinfo=timezone.utc)
+                if exp and exp < now:
+                    await c.execute(
+                        "UPDATE anti_betrayal_requests SET status='expired' WHERE id=$1 AND status='pending'",
+                        int(request_id),
+                    )
+                    return False, 'این درخواست منقضی شده است.'
+                if int(req['requester_id']) == int(admin_id):
+                    return False, 'درخواست‌دهنده نمی‌تواند درخواست خودش را تأیید کند.'
+                if int(req['target_id']) == int(admin_id):
+                    return False, 'کاربر هدف نمی‌تواند حذف خودش را تأیید کند.'
+                exists = await c.fetchval(
+                    "SELECT 1 FROM anti_betrayal_approvals WHERE request_id=$1 AND admin_id=$2",
+                    int(request_id), int(admin_id),
+                )
+                if exists:
+                    return False, 'شما قبلاً این درخواست را تأیید کرده‌اید.'
+                await c.execute(
+                    """
+                    INSERT INTO anti_betrayal_approvals (request_id, admin_id, admin_name)
+                    VALUES ($1,$2,$3)
+                    """,
+                    int(request_id), int(admin_id), (admin_name or '')[:80],
+                )
+        return True, ''
+
+    async def ab_mark_request(self, request_id: int, status: str) -> bool:
+        async with self._pool().acquire() as c:
+            if status == 'executed':
+                r = await c.execute(
+                    """
+                    UPDATE anti_betrayal_requests
+                    SET status='executed', executed_at=NOW()
+                    WHERE id=$1 AND status='pending'
+                    """,
+                    int(request_id),
+                )
+            else:
+                r = await c.execute(
+                    """
+                    UPDATE anti_betrayal_requests SET status=$2
+                    WHERE id=$1 AND status='pending'
+                    """,
+                    int(request_id), status,
+                )
+        return True
+
+    async def ab_expire_old_requests(self) -> list:
+        """Mark expired pending requests; return list of dicts for notification."""
+        async with self._pool().acquire() as c:
+            rows = await c.fetch(
+                """
+                UPDATE anti_betrayal_requests
+                SET status='expired'
+                WHERE status='pending' AND expires_at < NOW()
+                RETURNING id, chat_id, target_name, announce_message_id
+                """
+            )
+        return [dict(r) for r in rows]
