@@ -995,7 +995,34 @@ class MegaBot:
             await self.safe_send(chat_id, 'شناسه کاربر گزارش‌شده معتبر نیست.', reply_to=msg.get('message_id'), parse_mode=None)
             return True
         if int(target_id) == int(uid):
-            await self.safe_send(chat_id, 'نمی‌توانید خودتان را گزارش کنید.', reply_to=msg.get('message_id'), parse_mode=None)
+            await self.safe_send(
+                chat_id,
+                'نمی‌توانید خودتان را گزارش کنید.\nنمیتوانید اینکارا انجام دهید',
+                reply_to=msg.get('message_id'),
+                parse_mode=None,
+            )
+            return True
+        # Cannot report bots (including this bot)
+        is_target_bot = bool(isinstance(target_u, dict) and target_u.get('is_bot'))
+        if not is_target_bot and mode == 'reply' and isinstance(src_msg, dict):
+            fu = src_msg.get('from') or src_msg.get('sender') or {}
+            if isinstance(fu, dict) and fu.get('is_bot'):
+                is_target_bot = True
+        try:
+            my_bot_id = int(getattr(self, 'bot_id', 0) or 0)
+            if not my_bot_id and getattr(self, 'api', None) is not None:
+                my_bot_id = int(getattr(self.api, 'bot_id', 0) or 0)
+            if my_bot_id and int(target_id) == my_bot_id:
+                is_target_bot = True
+        except Exception:
+            pass
+        if is_target_bot:
+            await self.safe_send(
+                chat_id,
+                'نمی‌توانید ربات را گزارش کنید.\nنمیتوانید اینکارا انجام دهید',
+                reply_to=msg.get('message_id'),
+                parse_mode=None,
+            )
             return True
         # For id-mode verify membership already done; for reply re-check lightly
         if mode == 'reply':
@@ -1005,27 +1032,85 @@ class MegaBot:
                 if st in ('left', 'kicked'):
                     await self.safe_send(chat_id, 'این کاربر عضو این گروه نیست.', reply_to=msg.get('message_id'), parse_mode=None)
                     return True
+                if isinstance(mem, dict):
+                    mu = mem.get('user') if isinstance(mem.get('user'), dict) else {}
+                    if mu.get('is_bot'):
+                        await self.safe_send(
+                            chat_id,
+                            'نمی‌توانید ربات را گزارش کنید.\nنمیتوانید اینکارا انجام دهید',
+                            reply_to=msg.get('message_id'),
+                            parse_mode=None,
+                        )
+                        return True
+                    if mu and not target_u:
+                        target_u = mu
             except Exception:
                 pass
-        # Dedupe same report briefly
+
         import time as _time
-        if not hasattr(self, '_report_dedupe') or self._report_dedupe is None:
-            self._report_dedupe = {}
+        now = _time.time()
+        if not hasattr(self, '_report_cooldown') or self._report_cooldown is None:
+            self._report_cooldown = {}  # (chat, reporter) -> ts
+        if not hasattr(self, '_report_target_cd') or self._report_target_cd is None:
+            self._report_target_cd = {}  # (chat, reporter, target) -> ts
+        if not hasattr(self, '_report_msg_seen') or self._report_msg_seen is None:
+            self._report_msg_seen = {}  # (chat, src_mid) -> ts
+
+        # Purge stale entries
+        def _purge(d, max_age):
+            if len(d) > 800:
+                return {k: v for k, v in d.items() if now - v < max_age}
+            return d
+        self._report_cooldown = _purge(self._report_cooldown, 600)
+        self._report_target_cd = _purge(self._report_target_cd, 3700)
+        self._report_msg_seen = _purge(self._report_msg_seen, 3700)
+
         src_mid = int((src_msg or {}).get('message_id') or 0)
-        dkey = (int(chat_id), int(uid), int(target_id), src_mid)
-        now = _time.monotonic()
-        # purge old
-        if len(self._report_dedupe) > 500:
-            self._report_dedupe = {k: v for k, v in self._report_dedupe.items() if now - v < 120}
-        if dkey in self._report_dedupe and now - self._report_dedupe[dkey] < 45:
+
+        # Same message already reported
+        if src_mid:
+            mkey = (int(chat_id), int(src_mid))
+            if mkey in self._report_msg_seen:
+                await self.safe_send(
+                    chat_id,
+                    'قبلا این پیام برای مدیریت فرستاده شده\nنمیتوانید اینکارا انجام دهید',
+                    reply_to=msg.get('message_id'),
+                    parse_mode=None,
+                )
+                return True
+
+        # Global cooldown: one report every 5 minutes (per reporter in this group)
+        ckey = (int(chat_id), int(uid))
+        last_any = float(self._report_cooldown.get(ckey) or 0)
+        if last_any and (now - last_any) < 300:
+            left = int(300 - (now - last_any))
             await self.safe_send(
                 chat_id,
-                'این گزارش همین الان ثبت شده است.',
+                f'هر ۵ دقیقه یک‌بار می‌توانید گزارش بدهید.\nحدود {max(1, left)} ثانیه دیگر صبر کنید.\nنمیتوانید اینکارا انجام دهید',
                 reply_to=msg.get('message_id'),
                 parse_mode=None,
             )
             return True
-        self._report_dedupe[dkey] = now
+
+        # Same target within 1 hour
+        tkey = (int(chat_id), int(uid), int(target_id))
+        last_t = float(self._report_target_cd.get(tkey) or 0)
+        if last_t and (now - last_t) < 3600:
+            left_m = int((3600 - (now - last_t)) / 60) + 1
+            await self.safe_send(
+                chat_id,
+                f'این کاربر را در ۱ ساعت اخیر گزارش کرده‌اید.\nحدود {left_m} دقیقه دیگر صبر کنید.\nنمیتوانید اینکارا انجام دهید',
+                reply_to=msg.get('message_id'),
+                parse_mode=None,
+            )
+            return True
+
+        # Reserve slots only after validation; mark after successful delivery path below
+        # (set immediately so parallel updates don't double-send)
+        self._report_cooldown[ckey] = now
+        self._report_target_cd[tkey] = now
+        if src_mid:
+            self._report_msg_seen[(int(chat_id), int(src_mid))] = now
 
         a_link = self._user_md_link(reporter if isinstance(reporter, dict) else {}, uid)
         b_link = self._user_md_link(target_u if isinstance(target_u, dict) else {}, target_id)
