@@ -727,6 +727,335 @@ class MegaBot:
         elif kinds:
             log.info('UPDATE id=%s ignored kinds=%s', uid, kinds)
 
+
+    # ── User report system (group → admins PV) ─────────────────────────────
+    _REPORT_KEYWORDS = frozenset({
+        'گزارش', 'گذارش', 'گزارس', 'گرازش',
+        'report', 'ریپورت', 'ریپرت', 'ريپورت', 'ريپرت',
+    })
+    _report_dedupe: dict = {}  # key -> monotonic ts; class-level via instance dict in __init__ optional
+
+    def _normalize_report_keyword(self, token: str) -> str:
+        t = (token or '').strip().lower().replace('ي', 'ی').replace('ك', 'ک')
+        for ch in '.,!؟?،:؛':
+            t = t.strip(ch)
+        return t
+
+    def _is_report_keyword(self, token: str) -> bool:
+        t = self._normalize_report_keyword(token)
+        if t in self._REPORT_KEYWORDS:
+            return True
+        # ascii fold for report
+        if t in ('report', 'riport', 'reportt'):
+            return True
+        return False
+
+    def _parse_report_command(self, text: str, msg: dict) -> tuple[str, dict | None, int | None, str | None] | None:
+        """Return ('reply'|'id', target_user_dict_or_None, target_id_or_None, username_or_None) or None if not a report cmd."""
+        raw = (text or '').strip()
+        if not raw:
+            return None
+        parts = raw.split()
+        if not parts:
+            return None
+        first = parts[0]
+        if not self._is_report_keyword(first):
+            return None
+        # Method A: keyword alone (or keyword + noise) while replying
+        replied = msg.get('reply_to_message') if isinstance(msg.get('reply_to_message'), dict) else None
+        if len(parts) == 1:
+            if not replied:
+                return None  # bare keyword without reply → ignore (not a report command)
+            tu = replied.get('from') or replied.get('sender') or {}
+            if not isinstance(tu, dict) or not tu.get('id'):
+                return None
+            return ('reply', tu, int(tu['id']), (tu.get('username') or None))
+        # Method B: keyword + @user or numeric id (optional extra ignored)
+        target_tok = parts[1].strip().lstrip('@')
+        if not target_tok:
+            return None
+        if target_tok.isdigit() or (target_tok.startswith('-') and target_tok[1:].isdigit()):
+            tid = int(target_tok)
+            return ('id', None, tid, None)
+        # username (letters/digits/underscore)
+        uname = target_tok.lstrip('@')
+        # Only Latin usernames / underscores (Bale/Telegram style); reject Persian words
+        if uname and len(uname) >= 3 and all((('a' <= c <= 'z') or ('A' <= c <= 'Z') or c.isdigit() or c == '_') for c in uname):
+            return ('id', None, None, uname)
+        return None  # invalid format after keyword
+
+    def _user_label(self, u: dict | None, uid: int | None = None) -> str:
+        u = u or {}
+        name = (u.get('first_name') or u.get('name') or '').strip()
+        un = (u.get('username') or '').strip()
+        if name and un:
+            return f'{name} (@{un})'
+        if name:
+            return name
+        if un:
+            return f'@{un}'
+        if uid:
+            return str(uid)
+        if u.get('id'):
+            return str(u.get('id'))
+        return 'ناشناس'
+
+    def _group_link_label(self, chat: dict) -> tuple[str, str]:
+        title = (chat.get('title') or chat.get('username') or str(chat.get('id') or '')).strip() or 'گروه'
+        un = (chat.get('username') or '').strip()
+        if un:
+            link = f'https://ble.ir/{un.lstrip("@")}'
+            return title, link
+        return title, ''
+
+    async def _resolve_group_member(self, chat_id: int, user_id: int | None, username: str | None) -> tuple[dict | None, str | None]:
+        """Return (user_dict, error_message)."""
+        try:
+            if user_id is not None:
+                mem = await self.api.get_chat_member(chat_id, int(user_id))
+                if not isinstance(mem, dict):
+                    return None, 'کاربر در این گروه یافت نشد.'
+                st = (mem.get('status') or '').lower()
+                if st in ('left', 'kicked', ''):
+                    return None, 'این کاربر عضو این گروه نیست.'
+                u = mem.get('user') if isinstance(mem.get('user'), dict) else {'id': int(user_id)}
+                return u, None
+            if username:
+                # Try username as chat_id style (Telegram/Bale often accept @username for getChatMember)
+                for cand in (username, f'@{username}'):
+                    try:
+                        mem = await self.api.call(
+                            'getChatMember',
+                            {'chat_id': chat_id, 'user_id': cand},
+                            retries=0,
+                        )
+                        if isinstance(mem, dict) and 'result' in mem:
+                            mem = mem['result']
+                        if isinstance(mem, dict):
+                            st = (mem.get('status') or '').lower()
+                            if st in ('left', 'kicked', ''):
+                                return None, 'این کاربر عضو این گروه نیست.'
+                            u = mem.get('user') if isinstance(mem.get('user'), dict) else None
+                            if u and u.get('id'):
+                                return u, None
+                    except Exception:
+                        continue
+                # Fallback: DB lookup by username then verify membership
+                row = None
+                try:
+                    async with self.db._pool().acquire() as c:
+                        row = await c.fetchrow(
+                            "SELECT user_id, username, first_name FROM users WHERE lower(username)=lower($1) LIMIT 1",
+                            username,
+                        )
+                except Exception:
+                    row = None
+                if row and row.get('user_id'):
+                    return await self._resolve_group_member(chat_id, int(row['user_id']), None)
+                return None, 'کاربر با این آیدی در گروه پیدا نشد.'
+        except Exception as exc:
+            log.info('resolve member failed chat=%s: %s', chat_id, type(exc).__name__)
+            return None, 'بررسی عضویت کاربر ممکن نشد.'
+        return None, 'کاربر یافت نشد.'
+
+    async def _list_group_admin_ids(self, chat_id: int) -> list[int]:
+        ids: list[int] = []
+        try:
+            admins = await asyncio.wait_for(
+                self.api.call('getChatAdministrators', {'chat_id': chat_id}, retries=0),
+                timeout=6.0,
+            )
+            if isinstance(admins, dict) and 'result' in admins:
+                admins = admins['result']
+            if isinstance(admins, list):
+                for m in admins:
+                    if not isinstance(m, dict):
+                        continue
+                    st = (m.get('status') or '').lower()
+                    if st not in ('creator', 'administrator'):
+                        continue
+                    u = m.get('user') or {}
+                    if isinstance(u, dict) and u.get('id') and not u.get('is_bot'):
+                        ids.append(int(u['id']))
+        except Exception:
+            log.exception('getChatAdministrators for report chat=%s', chat_id)
+        # unique preserve order
+        seen = set()
+        out = []
+        for i in ids:
+            if i not in seen:
+                seen.add(i)
+                out.append(i)
+        return out
+
+    def _report_media_kind(self, src: dict) -> str:
+        if not isinstance(src, dict):
+            return 'text'
+        if src.get('photo'):
+            return 'photo'
+        if src.get('video'):
+            return 'video'
+        if src.get('animation') or src.get('gif'):
+            return 'animation'
+        if src.get('document'):
+            return 'document'
+        if src.get('voice'):
+            return 'voice'
+        if src.get('audio'):
+            return 'audio'
+        if src.get('sticker'):
+            return 'sticker'
+        if src.get('video_note'):
+            return 'video_note'
+        return 'text'
+
+    async def _deliver_report_to_admin(
+        self, admin_id: int, header: str, src_chat_id: int, src_msg: dict
+    ) -> None:
+        try:
+            await self.safe_send(int(admin_id), header, parse_mode=None, permanent=True, skip_ad=True)
+        except Exception:
+            log.info('report header fail admin=%s', admin_id)
+            return
+        kind = self._report_media_kind(src_msg)
+        if kind == 'text':
+            body = (src_msg.get('text') or src_msg.get('caption') or '').strip()
+            if body:
+                try:
+                    await self.safe_send(
+                        int(admin_id),
+                        f'پیام کاربر:\n{body[:3500]}',
+                        parse_mode=None,
+                        permanent=True,
+                        skip_ad=True,
+                    )
+                except Exception:
+                    pass
+            return
+        # Prefer copyMessage so media is delivered without download
+        mid = int(src_msg.get('message_id') or 0)
+        if mid:
+            try:
+                await self.api.copy_message(int(admin_id), int(src_chat_id), mid)
+                return
+            except Exception as exc:
+                log.info('copyMessage report fail admin=%s: %s', admin_id, type(exc).__name__)
+        # Fallback caption-only note
+        try:
+            await self.safe_send(
+                int(admin_id),
+                f'(رسانه قابل ارسال مجدد نبود — نوع: {kind})',
+                parse_mode=None,
+                permanent=True,
+                skip_ad=True,
+            )
+        except Exception:
+            pass
+
+    async def _try_handle_user_report(self, msg: dict, chat: dict, chat_id: int, uid: int, text: str) -> bool:
+        """Group user→admins report. Returns True if this message was a report command (handled)."""
+        parsed = self._parse_report_command(text, msg)
+        if not parsed:
+            return False
+        mode, tuser, tid, uname = parsed
+        reporter = msg.get('from') or msg.get('sender') or {}
+        # Resolve target user
+        if mode == 'reply':
+            target_u = tuser or {}
+            target_id = int(tid or target_u.get('id') or 0)
+            src_msg = msg.get('reply_to_message') or {}
+        else:
+            target_u, err = await self._resolve_group_member(chat_id, tid, uname)
+            if err or not target_u:
+                await self.safe_send(
+                    chat_id,
+                    err or 'کاربر یافت نشد.',
+                    reply_to=msg.get('message_id'),
+                    parse_mode=None,
+                )
+                return True
+            target_id = int(target_u.get('id') or 0)
+            # Without reply, no original message content — still report identity
+            src_msg = {}
+        if not target_id:
+            await self.safe_send(chat_id, 'شناسه کاربر گزارش‌شده معتبر نیست.', reply_to=msg.get('message_id'), parse_mode=None)
+            return True
+        if int(target_id) == int(uid):
+            await self.safe_send(chat_id, 'نمی‌توانید خودتان را گزارش کنید.', reply_to=msg.get('message_id'), parse_mode=None)
+            return True
+        # For id-mode verify membership already done; for reply re-check lightly
+        if mode == 'reply':
+            try:
+                mem = await self.api.get_chat_member(chat_id, target_id)
+                st = ((mem or {}).get('status') or '').lower() if isinstance(mem, dict) else ''
+                if st in ('left', 'kicked'):
+                    await self.safe_send(chat_id, 'این کاربر عضو این گروه نیست.', reply_to=msg.get('message_id'), parse_mode=None)
+                    return True
+            except Exception:
+                pass
+        # Dedupe same report briefly
+        import time as _time
+        if not hasattr(self, '_report_dedupe') or self._report_dedupe is None:
+            self._report_dedupe = {}
+        src_mid = int((src_msg or {}).get('message_id') or 0)
+        dkey = (int(chat_id), int(uid), int(target_id), src_mid)
+        now = _time.monotonic()
+        # purge old
+        if len(self._report_dedupe) > 500:
+            self._report_dedupe = {k: v for k, v in self._report_dedupe.items() if now - v < 120}
+        if dkey in self._report_dedupe and now - self._report_dedupe[dkey] < 45:
+            await self.safe_send(
+                chat_id,
+                'این گزارش همین الان ثبت شده است.',
+                reply_to=msg.get('message_id'),
+                parse_mode=None,
+            )
+            return True
+        self._report_dedupe[dkey] = now
+
+        a_label = self._user_label(reporter if isinstance(reporter, dict) else {}, uid)
+        b_label = self._user_label(target_u if isinstance(target_u, dict) else {}, target_id)
+        gtitle, glink = self._group_link_label(chat if isinstance(chat, dict) else {})
+        if glink:
+            gpart = f'گروه "{gtitle}" ({glink})'
+        else:
+            gpart = f'گروه "{gtitle}"'
+        header = (
+            f'کاربر "{a_label}" (uid:{uid}) کاربر "{b_label}" (uid:{target_id}) را در {gpart} گزارش کرده است.'
+        )
+        if src_msg:
+            header += '\n\nپیام کاربر گزارش‌شده در ادامه ارسال می‌شود.'
+        else:
+            header += '\n\n(گزارش با آیدی — پیام مشخصی پیوست نشده است.)'
+
+        admin_ids = await self._list_group_admin_ids(chat_id)
+        if not admin_ids:
+            await self.safe_send(
+                chat_id,
+                'ادمینی برای دریافت گزارش در این گروه یافت نشد.',
+                reply_to=msg.get('message_id'),
+                parse_mode=None,
+            )
+            return True
+        delivered = 0
+        for aid in admin_ids:
+            try:
+                await self._deliver_report_to_admin(aid, header, chat_id, src_msg or {})
+                delivered += 1
+            except Exception:
+                log.exception('report deliver admin=%s', aid)
+        await self.safe_send(
+            chat_id,
+            'گزارش شما ثبت شد. برای ادمین‌های گروه ارسال شد و به‌زودی به آن رسیدگی می‌شود.',
+            reply_to=msg.get('message_id'),
+            parse_mode=None,
+        )
+        log.info(
+            'user report chat=%s from=%s target=%s admins=%s delivered=%s',
+            chat_id, uid, target_id, len(admin_ids), delivered,
+        )
+        return True
+
     async def on_message(self, msg: dict) -> None:
         chat = msg.get('chat') or {}
         self._remember_chat(chat)
@@ -793,15 +1122,15 @@ class MegaBot:
             if is_grp_early and uid and uid != OWNER_ID:
                 gs_g = await self.db.get_group_settings(chat_id)
                 sec_g = (gs_g or {}).get('security') or {}
-                if sec_g.get('antigift') or sec_g.get('antigiftforward'):
+                if sec_g.get('antigift'):
                     is_gift_e = self._message_is_gift_packet(msg)
                     is_fwd_e = self._message_is_forwarded(msg)
                     hit_gift = False
                     reason_g = ''
-                    if is_gift_e and is_fwd_e and (sec_g.get('antigiftforward') or sec_g.get('antigift')):
+                    if is_gift_e and is_fwd_e:
                         hit_gift = True
                         reason_g = 'فوروارد پاکت هدیه'
-                    elif is_gift_e and (not is_fwd_e) and sec_g.get('antigift'):
+                    elif is_gift_e and (not is_fwd_e):
                         hit_gift = True
                         reason_g = 'پاکت هدیه'
                     if hit_gift:
@@ -888,6 +1217,14 @@ class MegaBot:
                 parse_mode=None,
             )
             return
+
+        # Group user reporting (reply keyword or report @id)
+        if is_group and uid and text:
+            try:
+                if await self._try_handle_user_report(msg, chat, chat_id, uid, text):
+                    return
+            except Exception:
+                log.exception('user report handler')
 
         if is_group and uid:
             try:
@@ -7185,7 +7522,6 @@ class MegaBot:
         ('antimention', '📢 قفل منشن انبوه'),
         ('antiforward', '📄 قفل فوروارد'),
         ('antigift', '🎁 قفل پاکت'),
-        ('antigiftforward', '🎁 قفل فوروارد پاکت'),
         ('antiphoto', '🖼️ قفل عکس'),
         ('antivideo', '🎬 قفل ویدیو'),
         ('antidoc', '📁 قفل فایل'),
@@ -7728,13 +8064,8 @@ class MegaBot:
             log.exception('gift packet detect')
             is_gift = False
         is_fwd = self._message_is_forwarded(msg)
-        if is_gift and sec.get('antigiftforward') and is_fwd:
-            reason = 'فوروارد پاکت هدیه'
-        elif is_gift and sec.get('antigift') and not is_fwd:
-            reason = 'پاکت هدیه'
-        elif is_gift and sec.get('antigift') and is_fwd and not sec.get('antigiftforward'):
-            # if only gift lock is on, still remove forwarded gifts
-            reason = 'پاکت هدیه'
+        if is_gift and sec.get('antigift'):
+            reason = 'فوروارد پاکت هدیه' if is_fwd else 'پاکت هدیه'
         elif sec.get('antiphoto') and msg.get('photo'):
             reason = 'عکس'
         elif sec.get('antivideo') and msg.get('video'):
